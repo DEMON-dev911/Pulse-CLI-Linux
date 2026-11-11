@@ -1,0 +1,14 @@
+/Users/viratkumar/Documents/RUST/Coding CLI/target/release/deps/serde-03d97696d2e2a90f.d: /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /Users/viratkumar/Documents/RUST/Coding\ CLI/target/release/build/serde-be8a6fc1a990e2a9/out/private.rs
+
+/Users/viratkumar/Documents/RUST/Coding CLI/target/release/deps/libserde-03d97696d2e2a90f.rlib: /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /Users/viratkumar/Documents/RUST/Coding\ CLI/target/release/build/serde-be8a6fc1a990e2a9/out/private.rs
+
+/Users/viratkumar/Documents/RUST/Coding CLI/target/release/deps/libserde-03d97696d2e2a90f.rmeta: /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /Users/viratkumar/Documents/RUST/Coding\ CLI/target/release/build/serde-be8a6fc1a990e2a9/out/private.rs
+
+/Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs:
+/Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs:
+/Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs:
+/Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs:
+/Users/viratkumar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs:
+/Users/viratkumar/Documents/RUST/Coding\ CLI/target/release/build/serde-be8a6fc1a990e2a9/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/viratkumar/Documents/RUST/Coding CLI/target/release/build/serde-be8a6fc1a990e2a9/out
