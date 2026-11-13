@@ -2,6 +2,8 @@
 
 An ultra-fast, autonomous terminal coding agent and vibe-coding CLI written in Rust.
 
+Created by **Virat Kumar**.
+
 `pulse` talks to any OpenAI-compatible `/v1/chat/completions` router, streams tokens
 live, and drives a full filesystem/shell tool suite on its own.
 
@@ -82,146 +84,25 @@ confirms every edit *and* every shell command, `balanced` (default) auto-approve
 and confirms destructive commands, `full-vibe` never prompts. `.pulserules`,
 `CLAUDE.md`, `AGENTS.md` and `.pulse/rules.md` are auto-ingested into the system prompt.
 
----
-
-## Binary target
-
-`Cargo.toml` declares an explicit binary so the installed command is exactly `pulse`:
-
-```toml
-[[bin]]
-name = "pulse"
-path = "src/main.rs"
-```
-
----
-
 ## Installation
 
-### Linux release builds
+Pulse is distributed as a prebuilt binary; installing it does not require Rust or
+Cargo.
 
-The GitHub Actions workflow at `.github/workflows/build-linux.yml` builds the
-`x86_64-unknown-linux-musl` release on `ubuntu-latest` and uploads
-`pulse-linux-x86_64.tar.gz` as the `pulse-linux-x86_64` workflow artifact. Run it
-manually from the Actions tab, or push a `v*` version tag to trigger it
-automatically. Download the artifact from that workflow run and attach the
-archive to the corresponding GitHub Release.
-
-Arch Linux and Omarchy users can install the release asset with `makepkg -si`
-using the repository's `PKGBUILD`. Before publishing it to AUR, replace
-`sha256sums=('SKIP')` with the release archive's SHA-256 checksum.
-
-### Option A — `cargo install` (recommended)
-
-Installs the optimized binary directly into `$HOME/.cargo/bin`, which rustup already
-puts on your `$PATH`:
+### Linux and macOS (`bash` / `zsh`)
 
 ```bash
-git clone <this-repo> pulse && cd pulse
-cargo install --path .
-pulse --version
+curl -fsSL https://raw.githubusercontent.com/DEMON-dev911/Pulse-CLI/main/install.sh | bash
 ```
 
-To install a different location:
+The installer places `pulse` at `~/.local/bin/pulse`. Arch Linux and Omarchy are
+supported; make sure `~/.local/bin` is on your `PATH`.
 
-```bash
-cargo install --path . --root ~/.local
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/DEMON-dev911/Pulse-CLI/main/install.ps1 | iex
 ```
-
-To update later:
-
-```bash
-cargo install --path . --force
-```
-
-### Option B — `install.sh` (GitHub Releases)
-
-Downloads the matching prebuilt GitHub Release asset for Linux x86_64 or macOS
-Apple Silicon, installs it to `~/.local/bin`, and prints a PATH export snippet
-if that directory is not already on your PATH:
-
-```bash
-chmod +x install.sh
-./install.sh
-```
-
-Set `PULSE_VERSION` or pass `--version 0.2.0` to choose a specific release.
-
-### Option C — manual
-
-```bash
-cargo build --release
-install -m 755 target/release/pulse ~/.local/bin/pulse
-export PATH="$HOME/.local/bin:$PATH"
-```
-
----
-
-## Step-by-step: macOS
-
-```bash
-# 1. Rust toolchain (skip if already installed)
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-
-# 2. Build and install
-cd /path/to/pulse
-cargo install --path .
-
-# 3. Make sure ~/.cargo/bin is on PATH (rustup does this by default)
-echo "$PATH" | tr ':' '\n' | grep -q "$HOME/.cargo/bin" \
-  || echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
-
-# 4. Reload and verify
-source ~/.zshrc
-cd ~ && pulse --version
-```
-
-macOS note: `zsh` is the default shell since Catalina; its rc file is `~/.zshrc`.
-
----
-
-## Step-by-step: Linux
-
-```bash
-# 1. Rust toolchain (skip if already installed)
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-
-# 2. Build and install
-cd /path/to/pulse
-cargo install --path .
-
-# 3. Make sure ~/.cargo/bin is on PATH
-grep -q '.cargo/bin' ~/.bashrc \
-  || echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc
-
-# 4. Reload and verify
-source ~/.bashrc
-cd / && pulse --version
-```
-
-Linux note: most distros default to `bash` with `~/.bashrc`. If you run `fish`, use
-`install.sh`, which writes `fish_add_path` into `~/.config/fish/config.fish`.
-
-> Building from source needs a C linker (`build-essential` on Debian/Ubuntu,
-> `base-devel` on Arch, `gcc` on Fedora).
-
----
-
-## Verifying a global install
-
-The binary must work from **any** directory — it resolves its project root from the
-directory you launch it in (`std::env::current_dir()`), never from where it was
-compiled:
-
-```bash
-cd /tmp && pulse --version
-cd "$HOME" && pulse --help
-```
-
-> A real `cargo install --path .` writes to your `~/.cargo/bin`. Note that
-> `cargo install --dry-run` is nightly-only and will fail on stable.
 
 ---
 
@@ -302,24 +183,7 @@ Run `/help` inside Pulse to see the resolved configuration and the global config
 
 ---
 
-## Verification
-
-The install and configuration paths are covered by the following checks:
-
-| Check | Result |
-| --- | --- |
-| `install.sh --dir <tmp> --no-path` | Builds release, installs, `--version` runs |
-| rc-file injection (zsh) | Writes the `export PATH=...` block |
-| Re-run installer | Idempotent — marker count stays at 1 |
-| fish branch | Writes `fish_add_path` to `config.fish` |
-| `uninstall.sh` rc cleanup | Removes the marker block cleanly |
-| Global config pickup | `model = global-model` resolved from `~/.config/pulse` |
-| Local overrides global (field-level) | `local-model` + inherited global endpoint |
-| History persistence | Commands written to `history.txt` |
-| `cargo build` | Succeeds with 0 warnings |
-| `cargo test` | 23/23 passing |
-
-Run the suite yourself:
+## Development checks
 
 ```bash
 cargo test
@@ -330,21 +194,10 @@ cargo test
 ## Uninstallation
 
 ```bash
-chmod +x uninstall.sh
-./uninstall.sh              # remove the binary + PATH snippet
-./uninstall.sh --purge      # also delete ~/.config/pulse (keys + history)
-./uninstall.sh --dry-run    # show what would happen, change nothing
+curl -fsSL https://raw.githubusercontent.com/DEMON-dev911/Pulse-CLI/main/uninstall.sh | bash
 ```
 
-The script removes `pulse` from `~/.local/bin`, `/usr/local/bin` and `~/.cargo/bin`,
-strips the `# >>> pulse installer >>>` block from your rc files, and leaves
-configuration alone unless `--purge` is passed.
-
-If you installed with `cargo install`, you can also use:
-
-```bash
-cargo uninstall pulse
-```
+This removes `~/.local/bin/pulse`; configuration and history are left intact.
 
 ---
 
