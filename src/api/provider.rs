@@ -44,18 +44,12 @@ pub struct ActiveProvider {
 }
 
 impl ActiveProvider {
-    /// `Some("FreeLLMAPI offline -> switched to Gemini")` when a fallback fired.
+    /// A generic notice when a fallback provider was selected.
     pub fn fallback_note(&self) -> Option<String> {
         if self.skipped.is_empty() {
             return None;
         }
-        let names = self
-            .skipped
-            .iter()
-            .map(|(label, _)| *label)
-            .collect::<Vec<_>>()
-            .join(" & ");
-        Some(format!("{names} offline -> switched to {}", self.provider.label))
+        Some("provider fallback active".to_string())
     }
 }
 
@@ -65,7 +59,8 @@ async fn probe(client: &Client, provider: &CandidateProvider) -> ProbeOutcome {
     let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
     let request = client.get(&url).bearer_auth(&provider.api_key).send();
 
-    let outcome = tokio::time::timeout(Duration::from_millis(provider.probe_timeout_ms), request).await;
+    let outcome =
+        tokio::time::timeout(Duration::from_millis(provider.probe_timeout_ms), request).await;
     match outcome {
         Err(_) => ProbeOutcome {
             online: false,

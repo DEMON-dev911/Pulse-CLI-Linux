@@ -9,6 +9,8 @@ pub mod shell;
 pub mod visual;
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -106,6 +108,17 @@ pub struct ToolContext {
     pub default_timeout: u64,
     /// Maximum bytes a single `read_file` call may return.
     pub max_read_bytes: usize,
+    /// Simulate mutations without changing files or starting shell commands.
+    pub dry_run: bool,
+    /// Planning mode rejects writes and non-read-only shell commands.
+    pub planning_mode: bool,
+    /// Shared turn cancellation flag used by streaming and child processes.
+    pub cancel: Arc<AtomicBool>,
+    pub cancel_listener_active: Arc<AtomicBool>,
+    pub cancel_input_pause: Arc<AtomicBool>,
+    pub cancel_input_paused: Arc<AtomicBool>,
+    /// Suppress tool decorations for print/JSON mode.
+    pub quiet: bool,
     /// LIFO stack of file mutations for `/undo`.
     pub snapshots: Vec<Snapshot>,
 }
@@ -118,6 +131,13 @@ impl ToolContext {
             mode,
             default_timeout,
             max_read_bytes: crate::config::DEFAULT_MAX_READ_BYTES,
+            dry_run: false,
+            planning_mode: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_listener_active: Arc::new(AtomicBool::new(false)),
+            cancel_input_pause: Arc::new(AtomicBool::new(false)),
+            cancel_input_paused: Arc::new(AtomicBool::new(false)),
+            quiet: false,
             snapshots: Vec::new(),
         }
     }
@@ -168,6 +188,13 @@ impl ToolContext {
             mode: self.mode,
             default_timeout: self.default_timeout,
             max_read_bytes: self.max_read_bytes,
+            dry_run: self.dry_run,
+            planning_mode: self.planning_mode,
+            cancel: Arc::clone(&self.cancel),
+            cancel_listener_active: Arc::clone(&self.cancel_listener_active),
+            cancel_input_pause: Arc::clone(&self.cancel_input_pause),
+            cancel_input_paused: Arc::clone(&self.cancel_input_paused),
+            quiet: self.quiet,
             snapshots: Vec::new(),
         }
     }
@@ -195,11 +222,19 @@ pub struct ToolOutcome {
 
 impl ToolOutcome {
     pub fn success(summary: impl Into<String>, content: impl Into<String>) -> Self {
-        Self { ok: true, summary: summary.into(), content: content.into() }
+        Self {
+            ok: true,
+            summary: summary.into(),
+            content: content.into(),
+        }
     }
 
     pub fn failure(summary: impl Into<String>, content: impl Into<String>) -> Self {
-        Self { ok: false, summary: summary.into(), content: content.into() }
+        Self {
+            ok: false,
+            summary: summary.into(),
+            content: content.into(),
+        }
     }
 }
 
@@ -213,6 +248,29 @@ pub const MAX_TOOL_OUTPUT: usize = 40_000;
 /// Execute a native tool by name. Never panics: all failures become
 /// [`ToolOutcome::failure`].
 pub async fn dispatch(name: &str, args: Value, ctx: &mut ToolContext) -> ToolOutcome {
+    if ctx.planning_mode && matches!(name, "write_file" | "edit_file" | "delete_file") {
+        return ToolOutcome::failure(
+            "planning mode",
+            "File mutations are blocked in Planning Mode.",
+        );
+    }
+    if ctx.dry_run && name == "inspect_ui" {
+        if ctx.quiet {
+            eprintln!("dry run · UI inspection was not started for the requested target");
+        } else {
+            crate::ui::print_hint("dry run · UI inspection was not started");
+        }
+        return ToolOutcome::success(
+            "dry run · inspect_ui",
+            "Dry run: UI inspection was not started and no screenshot was written.",
+        );
+    }
+    if ctx.dry_run && matches!(name, "save_user_memory" | "forget_user_memory") {
+        return ToolOutcome::success(
+            format!("dry run · {name}"),
+            format!("Dry run: `{name}` was not applied."),
+        );
+    }
     let result: Result<ToolOutcome> = match name {
         "read_file" => fs::read_file(&args, ctx),
         "write_file" => fs::write_file(&args, ctx),
@@ -224,6 +282,8 @@ pub async fn dispatch(name: &str, args: Value, ctx: &mut ToolContext) -> ToolOut
         "run_command" => shell::run_command(&args, ctx).await,
         "view_git_diff" => shell::view_git_diff(&args, ctx).await,
         "inspect_ui" => visual::inspect_ui(&args, ctx),
+        "save_user_memory" => save_user_memory(&args),
+        "forget_user_memory" => forget_user_memory(&args),
         other => Err(anyhow::anyhow!("unknown tool `{other}`")),
     };
 
@@ -231,6 +291,20 @@ pub async fn dispatch(name: &str, args: Value, ctx: &mut ToolContext) -> ToolOut
         Ok(outcome) => outcome,
         Err(e) => ToolOutcome::failure("failed", format!("Error: {e:#}")),
     }
+}
+
+fn save_user_memory(args: &Value) -> Result<ToolOutcome> {
+    let category = required_str(args, "category")?;
+    let key = required_str(args, "key")?;
+    let value = required_str(args, "value")?;
+    let result = crate::memory::MemoryStore::open()?.save_user_memory(&category, &key, &value)?;
+    Ok(ToolOutcome::success("saved local user memory", result))
+}
+
+fn forget_user_memory(args: &Value) -> Result<ToolOutcome> {
+    let query = required_str(args, "query")?;
+    let result = crate::memory::MemoryStore::open()?.forget_user_memory(&query)?;
+    Ok(ToolOutcome::success("updated local user memory", result))
 }
 
 /// Whether `name` is a native, side-effect-free tool whose work is pure
@@ -396,6 +470,33 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["target_url_or_file"]
             }),
         ),
+        ToolDefinition::new(
+            "save_user_memory",
+            "Save an explicit, durable user preference or fact locally in ~/.pulse/memory. \
+             Use only for information the user states about themselves or their preferences; \
+             never save credentials, secrets, or inferred sensitive attributes. Keep facts concise.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "enum": ["identity", "role_and_skill_level", "communication_style", "tech_preferences", "likes_and_dislikes", "fact"] },
+                    "key": { "type": "string", "description": "Field name or concise fact label." },
+                    "value": { "type": "string", "description": "Preference or durable fact stated by the user." }
+                },
+                "required": ["category", "key", "value"]
+            }),
+        ),
+        ToolDefinition::new(
+            "forget_user_memory",
+            "Remove locally saved profile preferences or durable facts matching a query after \
+             the user asks Pulse to forget or update them.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Name, preference, or fact text to remove." }
+                },
+                "required": ["query"]
+            }),
+        ),
     ]
 }
 
@@ -515,23 +616,39 @@ pub fn confirm(prompt: &str, ctx: &mut ToolContext) -> Result<bool> {
         return Ok(true);
     }
 
-    let theme = dialoguer::theme::ColorfulTheme::default();
-    let items = ["Yes, run it", "No, skip this", "Always allow for this session"];
-    let selection = dialoguer::Select::with_theme(&theme)
-        .with_prompt(prompt)
-        .items(&items)
-        .default(0)
-        .interact();
-
-    match selection {
-        Ok(0) => Ok(true),
-        Ok(1) => Ok(false),
-        Ok(_) => {
+    let _listener_pause = if ctx.cancel_listener_active.load(Ordering::SeqCst) {
+        ctx.cancel_input_pause.store(true, Ordering::SeqCst);
+        while !ctx.cancel_input_paused.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Some(ListenerPauseGuard {
+            pause: Arc::clone(&ctx.cancel_input_pause),
+        })
+    } else {
+        None
+    };
+    let response: String = dialoguer::Input::new()
+        .with_prompt(format!("{prompt} [y]es / [n]o / [a]lways for session"))
+        .default("n".to_string())
+        .interact_text()
+        .map_err(|error| anyhow::anyhow!("permission prompt failed: {error}"))?;
+    match response.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(true),
+        "a" | "always" => {
             ctx.set_mode(Permission::FullVibe);
             Ok(true)
         }
-        // Non-interactive stdin: fail closed.
-        Err(_) => Ok(false),
+        _ => Ok(false),
+    }
+}
+
+struct ListenerPauseGuard {
+    pause: Arc<AtomicBool>,
+}
+
+impl Drop for ListenerPauseGuard {
+    fn drop(&mut self) {
+        self.pause.store(false, Ordering::SeqCst);
     }
 }
 
@@ -584,7 +701,10 @@ pub fn clamp_lines(text: &str, max_lines: usize) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str(&format!("… [{} lines omitted] …\n", lines.len() - head - tail));
+    out.push_str(&format!(
+        "… [{} lines omitted] …\n",
+        lines.len() - head - tail
+    ));
     for line in &lines[lines.len() - tail..] {
         out.push_str(line);
         out.push('\n');

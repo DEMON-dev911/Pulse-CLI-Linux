@@ -58,15 +58,27 @@ pub struct Message {
 
 impl Message {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: "system".into(), content: Some(content.into()), ..Default::default() }
+        Self {
+            role: "system".into(),
+            content: Some(content.into()),
+            ..Default::default()
+        }
     }
 
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user".into(), content: Some(content.into()), ..Default::default() }
+        Self {
+            role: "user".into(),
+            content: Some(content.into()),
+            ..Default::default()
+        }
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: "assistant".into(), content: Some(content.into()), ..Default::default() }
+        Self {
+            role: "assistant".into(),
+            content: Some(content.into()),
+            ..Default::default()
+        }
     }
 
     /// Assistant turn carrying zero or more tool calls.
@@ -154,6 +166,8 @@ impl Usage {
         }
         if other.total_tokens > 0 {
             self.total_tokens = other.total_tokens;
+        } else if other.prompt_tokens > 0 || other.completion_tokens > 0 {
+            self.total_tokens = self.prompt_tokens.saturating_add(self.completion_tokens);
         }
     }
 }
@@ -162,7 +176,10 @@ impl Usage {
 pub fn parse_usage(v: &Value) -> Usage {
     Usage {
         prompt_tokens: v.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
-        completion_tokens: v.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+        completion_tokens: v
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
         total_tokens: v.get("total_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
     }
 }

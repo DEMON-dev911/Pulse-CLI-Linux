@@ -28,9 +28,9 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-/// FreeLLMAPI "no-account" default key.
+/// Default key used by the local router.
 pub const DEFAULT_API_KEY: &str = "freellmapi-fb82da58a9c9cdb10a644a37cd7a02a795ba4b097892e210";
-/// Default router endpoint (local FreeLLMAPI gateway).
+/// Default local router endpoint.
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:31415/v1";
 /// `auto` lets the router perform dynamic failover model selection.
 pub const DEFAULT_MODEL: &str = "auto";
@@ -43,8 +43,8 @@ pub const DEFAULT_MAX_READ_BYTES: usize = 1_000_000;
 // Auto-fallback provider chain (priority order)
 // ---------------------------------------------------------------------------
 
-/// Display label for the local FreeLLMAPI gateway (priority 1).
-pub const FREELLMAPI_LABEL: &str = "FreeLLMAPI Gateway";
+/// Display label for the local endpoint (priority 1).
+pub const LOCAL_ENDPOINT_LABEL: &str = "Local endpoint";
 /// Google Gemini OpenAI-compatible endpoint (priority 2).
 pub const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 /// Default Gemini model.
@@ -84,8 +84,6 @@ pub struct CandidateProvider {
 /// Result of the live provider probe, rendered by [`crate::ui::print_banner`].
 #[derive(Debug, Clone)]
 pub struct ProviderStatus {
-    /// Friendly provider name, e.g. `Gemini`.
-    pub label: String,
     /// Model in use on the selected provider.
     pub model: String,
     /// Endpoint actually targeted.
@@ -94,8 +92,88 @@ pub struct ProviderStatus {
     pub detail: String,
     /// Probe round-trip time in milliseconds.
     pub latency_ms: u128,
-    /// `Some("FreeLLMAPI offline -> switched to Gemini")` when a fallback fired.
+    /// A generic notice when a fallback provider was selected.
     pub fallback_note: Option<String>,
+}
+
+/// A user-saved provider profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelProfile {
+    pub label: String,
+    pub provider: String,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+fn model_profiles_path() -> Result<PathBuf> {
+    config_dir()
+        .map(|dir| dir.join("models.json"))
+        .context("could not determine the global config directory")
+}
+
+/// Read saved BYOK profiles, treating an absent profile file as an empty list.
+pub fn model_profiles() -> Result<Vec<ModelProfile>> {
+    let path = model_profiles_path()?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading model profiles from {}", path.display()))?;
+    serde_json::from_str(&content)
+        .with_context(|| format!("parsing model profiles from {}", path.display()))
+}
+
+/// Save or replace a named BYOK profile with private file permissions.
+pub fn save_model_profile(profile: ModelProfile) -> Result<()> {
+    anyhow::ensure!(
+        !profile.label.trim().is_empty(),
+        "profile label cannot be empty"
+    );
+    let key_is_optional = profile.provider.to_ascii_lowercase().contains("custom");
+    anyhow::ensure!(
+        key_is_optional || !profile.api_key.trim().is_empty(),
+        "API key cannot be empty for this provider"
+    );
+    anyhow::ensure!(
+        !profile.base_url.trim().is_empty(),
+        "base URL cannot be empty"
+    );
+    anyhow::ensure!(!profile.model.trim().is_empty(), "model ID cannot be empty");
+
+    let path = model_profiles_path()?;
+    let parent = path.parent().context("model profiles path has no parent")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let mut profiles = model_profiles()?;
+    profiles.retain(|saved| !saved.label.eq_ignore_ascii_case(&profile.label));
+    profiles.push(profile);
+
+    let tmp = path.with_extension("json.tmp");
+    let rendered = serde_json::to_vec_pretty(&profiles).context("serializing model profiles")?;
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&rendered)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -205,7 +283,7 @@ fn cloud_candidate(
 pub fn label_for_url(url: &str) -> &'static str {
     let u = url.to_ascii_lowercase();
     if u.contains("127.0.0.1:31415") || u.contains("localhost:31415") {
-        FREELLMAPI_LABEL
+        LOCAL_ENDPOINT_LABEL
     } else if u.contains("generativelanguage.googleapis.com") {
         "Gemini"
     } else if u.contains("api.groq.com") {
@@ -324,15 +402,17 @@ impl AppConfig {
     ) -> Result<Self> {
         let raw_root = match cwd_override {
             Some(p) => p,
-            None => env::current_dir().context("unable to determine the current working directory")?,
+            None => {
+                env::current_dir().context("unable to determine the current working directory")?
+            }
         };
         let project_root = normalize_path(&raw_root);
 
         let global_cfg = global_config_path()
             .and_then(|p| read_config_at(&p))
             .unwrap_or_default();
-        let local_cfg = read_config_at(&project_root.join(".pulse").join("config.json"))
-            .unwrap_or_default();
+        let local_cfg =
+            read_config_at(&project_root.join(".pulse").join("config.json")).unwrap_or_default();
         let file_cfg = merge_file_configs(local_cfg, global_cfg);
 
         let api_key = flag_api_key
@@ -364,13 +444,24 @@ impl AppConfig {
         // Defaults to on: opt out with `PULSE_AUTO_FALLBACK=false`.
         let auto_fallback = env::var("PULSE_AUTO_FALLBACK")
             .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                )
+            })
             .unwrap_or(true);
 
         let max_read_bytes = file_cfg.max_read_bytes.unwrap_or(DEFAULT_MAX_READ_BYTES);
 
-        let price_in = env::var("PULSE_PRICE_IN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.15);
-        let price_out = env::var("PULSE_PRICE_OUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.60);
+        let price_in = env::var("PULSE_PRICE_IN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.15);
+        let price_out = env::var("PULSE_PRICE_OUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.60);
 
         let theme = file_cfg
             .theme
@@ -393,11 +484,11 @@ impl AppConfig {
         })
     }
 
-    /// Build the ordered auto-fallback chain: the local FreeLLMAPI gateway
+    /// Build the ordered auto-fallback chain: the local endpoint
     /// followed by every cloud provider whose API key is present.
     pub fn provider_candidates(&self) -> Vec<CandidateProvider> {
         let mut out = vec![CandidateProvider {
-            label: FREELLMAPI_LABEL,
+            label: LOCAL_ENDPOINT_LABEL,
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
             model: self.model.clone(),
@@ -485,13 +576,12 @@ impl AppConfig {
         existing.max_read_bytes = Some(self.max_read_bytes);
         existing.theme = Some(self.theme.clone());
 
-        let rendered = serde_json::to_string_pretty(&existing)
-            .context("serialising the configuration")?;
+        let rendered =
+            serde_json::to_string_pretty(&existing).context("serialising the configuration")?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, format!("{rendered}\n"))
             .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path)
-            .with_context(|| format!("replacing {}", path.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
         Ok(path)
     }
 
@@ -533,13 +623,19 @@ mod tests {
 
     #[test]
     fn normalises_dot_and_dotdot() {
-        assert_eq!(normalize_path(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(
+            normalize_path(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
         assert_eq!(normalize_path(Path::new("")), PathBuf::from("."));
     }
 
     #[test]
     fn providers_map_to_friendly_labels() {
-        assert_eq!(label_for_url("http://127.0.0.1:31415/v1"), FREELLMAPI_LABEL);
+        assert_eq!(
+            label_for_url("http://127.0.0.1:31415/v1"),
+            LOCAL_ENDPOINT_LABEL
+        );
         assert_eq!(label_for_url(GEMINI_BASE_URL), "Gemini");
         assert_eq!(label_for_url(GROQ_BASE_URL), "Groq");
         assert_eq!(label_for_url(ANTHROPIC_BASE_URL), "Anthropic");

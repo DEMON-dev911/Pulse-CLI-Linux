@@ -146,7 +146,9 @@ pub struct McpManager {
 impl McpManager {
     /// Create an empty manager with no servers attached.
     pub fn new() -> Self {
-        Self { servers: Vec::new() }
+        Self {
+            servers: Vec::new(),
+        }
     }
 
     /// Spawn and hand-shake a server, then discover its tools.
@@ -226,14 +228,19 @@ impl McpManager {
 
         let tools = self.list_tools(idx).await?;
 
-        let resource_templates =
-            match request(&mut self.servers[idx], "resources/templates/list", json!({})).await {
-                Ok(result) => parse_resource_templates(&result),
-                Err(err) => match err.downcast_ref::<RpcError>() {
-                    Some(rpc) if rpc.code == METHOD_NOT_FOUND => Vec::new(),
-                    _ => return Err(err.context("resources/templates/list request failed")),
-                },
-            };
+        let resource_templates = match request(
+            &mut self.servers[idx],
+            "resources/templates/list",
+            json!({}),
+        )
+        .await
+        {
+            Ok(result) => parse_resource_templates(&result),
+            Err(err) => match err.downcast_ref::<RpcError>() {
+                Some(rpc) if rpc.code == METHOD_NOT_FOUND => Vec::new(),
+                _ => return Err(err.context("resources/templates/list request failed")),
+            },
+        };
 
         Ok((tools, resource_templates))
     }
@@ -248,9 +255,12 @@ impl McpManager {
 
     /// Whether `qualified_name` refers to a tool owned by an MCP server.
     pub fn is_mcp_tool(&self, qualified_name: &str) -> bool {
-        self.servers
-            .iter()
-            .any(|server| server.tools.iter().any(|t| t.qualified_name == qualified_name))
+        self.servers.iter().any(|server| {
+            server
+                .tools
+                .iter()
+                .any(|t| t.qualified_name == qualified_name)
+        })
     }
 
     /// Invoke an MCP tool and return its text output.
@@ -299,7 +309,11 @@ impl McpManager {
                 } else {
                     format!("{} (MCP server `{}`)", tool.description, tool.server)
                 };
-                ToolDefinition::new(&tool.qualified_name, &description, tool.input_schema.clone())
+                ToolDefinition::new(
+                    &tool.qualified_name,
+                    &description,
+                    tool.input_schema.clone(),
+                )
             })
             .collect()
     }
@@ -363,9 +377,12 @@ async fn spawn_server(cfg: &McpServerConfig) -> Result<ServerHandle> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("failed to spawn MCP server `{}` ({})", cfg.name, cfg.command))?;
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to spawn MCP server `{}` ({})",
+            cfg.name, cfg.command
+        )
+    })?;
 
     let stdin = child
         .stdin
@@ -646,7 +663,13 @@ fn render_command(cfg: &McpServerConfig) -> String {
 /// Replace every non-`[A-Za-z0-9_]` character with `_`.
 fn sanitize(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -654,10 +677,7 @@ fn sanitize(name: &str) -> String {
 async fn failure_reason(handle: &ServerHandle, err: &anyhow::Error) -> String {
     let detail = format!("{err:#}");
     let tail = handle.stderr_tail.lock().await;
-    let captured: Vec<&String> = tail
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
+    let captured: Vec<&String> = tail.iter().filter(|line| !line.trim().is_empty()).collect();
     if captured.is_empty() {
         return detail;
     }

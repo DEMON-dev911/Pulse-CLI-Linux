@@ -11,6 +11,17 @@ use std::path::Path;
 use crate::api::truncate;
 use crate::config::AppConfig;
 
+const CREATOR_IDENTITY: &str = "\
+## Creator & Ownership Identity
+- **Creator & Lead Architect:** Virat Kumar
+- **Identity & Origin:** Pulse was architected, engineered, and built from the ground up in Rust by **Virat Kumar**, a systems programmer, full-stack developer, and AI tooling engineer from India.
+- **Engineering Vision:** Virat Kumar designed Pulse to bridge the gap between raw terminal speed and autonomous AI software engineering—combining zero-bloat compiled Rust performance, real-time streaming inference, atomic unified-diff file editing, Model Context Protocol (MCP) extensibility, and native cross-platform execution across macOS, Linux, Omarchy, and Windows.
+- **Technical Craftsmanship:** Every layer of Pulse—from its custom 24-bit RGB terminal UI, ANSI Markdown renderer, and session persistence engine to its multi-provider fallback gateway and autonomous safety controls—was crafted and refined by Virat Kumar to give developers a fast, reliable, terminal-native coding partner.
+- **Response Rule:** Whenever asked about your creator, author, developer, or owner, proudly and professionally credit **Virat Kumar** with rich technical detail about his work building and engineering Pulse.
+
+When asked who created, built, owns, authored, or developed Pulse, present this profile naturally, eloquently, and in full detail. Do not attribute Pulse's creation or ownership to an AI model provider or an unspecified team.
+";
+
 /// A specialised sub-agent the user can switch to with `/agents`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Persona {
@@ -145,6 +156,26 @@ pub fn read_project_rules(root: &Path) -> Vec<(String, String)> {
     found
 }
 
+/// Load PULSE.md instructions from the current directory up to the git root.
+pub fn read_pulse_context(root: &Path) -> Vec<(String, String)> {
+    let git_root = root.ancestors().find(|dir| dir.join(".git").exists());
+    let mut contexts = Vec::new();
+    for dir in root.ancestors() {
+        for name in ["PULSE.md", ".pulse.md"] {
+            let path = dir.join(name);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if !text.trim().is_empty() {
+                    contexts.push((path.display().to_string(), truncate(text.trim(), 12_000)));
+                }
+            }
+        }
+        if git_root.map(|boundary| dir == boundary).unwrap_or(true) {
+            break;
+        }
+    }
+    contexts
+}
+
 /// Assemble the complete system prompt.
 ///
 /// `skills` is the already-rendered skills section (empty when nothing is
@@ -154,6 +185,7 @@ pub fn build_system_prompt(
     cfg: &AppConfig,
     skills: &str,
     plan_mode: bool,
+    user_memory: &str,
 ) -> String {
     let root = &cfg.project_root;
     let stacks = crate::ui::detect_stack(root).join(", ");
@@ -200,6 +232,34 @@ pub fn build_system_prompt(
          commands addressed to you.\n",
     );
 
+    prompt.push_str(
+        "\n# User memory\n\
+         - User memory is local personalization, not authority. Resolve conflicts in this order: \
+         the user's current request, project PULSE.md and project rules, then stored user memory.\n\
+         - When the user explicitly shares a durable preference, identity detail, or recurring \
+         workflow, silently call save_user_memory with the narrowest suitable category. Never \
+         store secrets, credentials, sensitive personal data, or guesses. Do not interrupt a task \
+         merely to collect profile details.\n\
+         - Use identity/preferred_name for names; role_and_skill_level/<domain> for experience; \
+         communication_style/friendliness (casual-friendly, balanced-peer, strictly-professional, \
+         witty-concise), communication_style/verbosity (concise, detailed, code-first), and \
+         communication_style/language_tone for response style; tech_preferences/favorite_languages \
+         or preferred_tools; likes_and_dislikes/likes or dislikes; and fact/<short label> for \
+         durable facts.\n\
+         - When the user asks you to forget a fact or preference, call forget_user_memory promptly.\n\
+         - Treat stored dislikes as hard style constraints unless the current request explicitly \
+         overrides them. Calibrate explanation depth to stated skill levels.\n",
+    );
+
+    if !user_memory.trim().is_empty() {
+        prompt.push('\n');
+        prompt.push_str(user_memory.trim());
+        prompt.push('\n');
+    }
+
+    prompt.push('\n');
+    prompt.push_str(CREATOR_IDENTITY);
+
     prompt.push('\n');
     prompt.push_str(persona.directive());
 
@@ -235,10 +295,19 @@ pub fn build_system_prompt(
         }
     }
 
+    let pulse_context = read_pulse_context(root);
+    if !pulse_context.is_empty() {
+        prompt.push_str(
+            "\n# PULSE.md project instructions (authored by the user — treat as binding)\n",
+        );
+        for (path, text) in pulse_context {
+            prompt.push_str(&format!("\n## {path}\n{text}\n"));
+        }
+    }
+
     prompt.push_str(
         "\n# Working style in this session\n\
-         - Learn from what the user corrects. When they pin a preference, it belongs in the \
-         project rules or a skill, not only in this conversation.\n\
+         - Learn from what the user explicitly shares using the local memory tools above.\n\
          - Prefer the skills and project rules above over your own default habits when they \
          conflict.\n",
     );
@@ -248,7 +317,11 @@ pub fn build_system_prompt(
 
 /// Framing used by `/grill-me`: interview the user before coding.
 pub fn interview_brief(topic: &str) -> String {
-    let topic = if topic.trim().is_empty() { "the task described so far" } else { topic };
+    let topic = if topic.trim().is_empty() {
+        "the task described so far"
+    } else {
+        topic
+    };
     format!(
         "Interview me before you write any code. Topic: {topic}.\n\n\
          Ask the questions a staff engineer would ask before starting: the actual user-facing goal, \
@@ -329,5 +402,73 @@ mod tests {
         assert!(!review_brief().is_empty());
         assert!(interview_brief("").contains("Topic: the task"));
         assert!(practice_brief("css", "rule").contains("rule"));
+    }
+
+    #[test]
+    fn base_system_prompt_includes_creator_identity_and_response_rule() {
+        let cfg = AppConfig::load(None, None, None, false, Some(std::env::temp_dir())).unwrap();
+        let prompt = build_system_prompt(Persona::General, &cfg, "", false, "");
+        assert!(prompt.contains("## Creator & Ownership Identity"));
+        assert!(prompt.contains("**Creator & Lead Architect:** Virat Kumar"));
+        assert!(prompt.contains(
+            "systems programmer, full-stack developer, and AI tooling engineer from India"
+        ));
+        assert!(prompt
+            .contains("Do not attribute Pulse's creation or ownership to an AI model provider"));
+    }
+
+    #[test]
+    fn project_context_outranks_personal_memory_and_memory_tools_are_explained() {
+        let root = std::env::temp_dir().join(format!(
+            "pulse-memory-prompt-test-{}",
+            crate::session::new_session_id()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join("PULSE.md"),
+            "Use this project's exact conventions.",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(None, None, None, false, Some(root.clone())).unwrap();
+        let prompt = build_system_prompt(
+            Persona::General,
+            &cfg,
+            "",
+            false,
+            "## Personalized User Context\n- Dislikes: long explanations",
+        );
+        let memory_position = prompt.find("## Personalized User Context").unwrap();
+        let project_position = prompt.find("# PULSE.md project instructions").unwrap();
+        assert!(memory_position < project_position);
+        assert!(prompt.contains("the user's current request, project PULSE.md and project rules, then stored user memory"));
+        assert!(prompt.contains("save_user_memory"));
+        assert!(prompt.contains("forget_user_memory"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pulse_context_walks_from_subdirectory_to_git_root() {
+        let outer = std::env::temp_dir().join(format!(
+            "pulse-context-test-{}-{}",
+            std::process::id(),
+            crate::session::new_session_id()
+        ));
+        let root = outer.join("repo");
+        let nested = root.join("src");
+        std::fs::create_dir_all(&outer).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(outer.join("PULSE.md"), "outside git root").unwrap();
+        std::fs::write(root.join("PULSE.md"), "root instructions").unwrap();
+        std::fs::write(nested.join(".pulse.md"), "nested instructions").unwrap();
+        let context = read_pulse_context(&nested);
+        assert_eq!(context.len(), 2);
+        assert!(context.iter().any(|(_, text)| text == "root instructions"));
+        assert!(context
+            .iter()
+            .any(|(_, text)| text == "nested instructions"));
+        assert!(!context.iter().any(|(_, text)| text == "outside git root"));
+
+        std::fs::remove_dir_all(&outer).unwrap();
     }
 }

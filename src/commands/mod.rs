@@ -8,13 +8,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use copypasta::{ClipboardContext, ClipboardProvider};
 
 use crate::agent::{personas, Agent, Persona};
 use crate::api::truncate;
 use crate::config;
 use crate::mcp::McpServerConfig;
+use crate::memory::CommunicationStyle;
 use crate::tools::{shell, Permission};
 use crate::ui;
 
@@ -29,18 +30,34 @@ pub async fn handle(input: &str, agent: &mut Agent) -> Result<bool> {
     let mut parts = body.split_whitespace();
     let command = parts.next().unwrap_or("").to_lowercase();
     let args: Vec<&str> = parts.collect();
+    agent.record_slash_command(&format!("/{command}"))?;
 
     match command.as_str() {
         // -- workspace & agents ---------------------------------------------
         "help" | "h" | "?" => cmd_help(agent),
         "add-dir" | "adddir" | "mount" => cmd_add_dir(&args, agent),
-        "agents" | "agent" | "persona" => cmd_agents(&args, agent),
+        "agents" | "agent" => cmd_agents(&args, agent),
+        "persona" => cmd_persona(&args, agent)?,
+        "memory" => cmd_memory(&args, agent)?,
         "ask" => cmd_ask(&args, agent).await,
+        "commands" => {
+            let count = agent.refresh_custom_commands()?;
+            if count == 0 {
+                ui::info(
+                    "No custom commands found in .pulse/commands or the global commands directory.",
+                );
+            } else {
+                for name in agent.custom_command_names() {
+                    println!("  /{name}");
+                }
+            }
+        }
         "clear" | "new" | "reset" => {
             if agent.conv.is_empty() {
                 ui::info("History is already empty.");
             } else {
                 agent.clear_history();
+                agent.persist_session()?;
                 ui::success("Conversation history cleared. System rules and skills retained.");
             }
         }
@@ -74,7 +91,9 @@ pub async fn handle(input: &str, agent: &mut Agent) -> Result<bool> {
 
         // -- settings, system & MCP ------------------------------------------
         "config" | "settings" => cmd_config(agent),
+        "api" => cmd_api(&args, agent),
         "model" => cmd_model(&args, agent).await,
+        "mode" => cmd_mode(&args, agent),
         "mcp" => cmd_mcp(&args, agent).await,
         "permissions" | "permission" | "perms" => cmd_permissions(&args, agent),
         "theme" => cmd_theme(&args, agent),
@@ -92,7 +111,7 @@ pub async fn handle(input: &str, agent: &mut Agent) -> Result<bool> {
         "push" => cmd_git_remote("push", agent).await,
         "pull" => cmd_git_remote("pull", agent).await,
         "doctor" => cmd_doctor(agent).await,
-        "usage" | "cost" => agent.print_session_summary(),
+        "usage" | "cost" => agent.print_usage_dashboard(),
         "init" => cmd_init(agent),
         "vibe" | "auto" => {
             if agent.toggle_vibe() {
@@ -105,7 +124,13 @@ pub async fn handle(input: &str, agent: &mut Agent) -> Result<bool> {
             ui::info("Goodbye.");
             return Ok(false);
         }
-        other => ui::warn(&format!("Unknown command `/{other}` — try /help")),
+        other => {
+            if let Some(template) = agent.custom_command(other, &args.join(" ")) {
+                agent.run_turn(&template).await?;
+            } else {
+                ui::warn(&format!("Unknown command `/{other}` — try /help"));
+            }
+        }
     }
 
     println!();
@@ -120,18 +145,45 @@ const SECTIONS: [(&str, &[(&str, &str)]); 6] = [
     (
         "Workspace & agents",
         &[
-            ("/add-dir <path>", "mount an external directory into the sandbox"),
-            ("/agents [name]", "list or switch personas (general/architect/frontend/auditor)"),
-            ("/ask <question>", "one-off question, never written to history"),
-            ("/clear, /new", "clear history, keep system rules and skills"),
+            (
+                "/add-dir <path>",
+                "mount an external directory into the sandbox",
+            ),
+            (
+                "/agents [name]",
+                "list or switch personas (general/architect/frontend/auditor)",
+            ),
+            (
+                "/ask <question>",
+                "one-off question, never written to history",
+            ),
+            (
+                "/clear, /new",
+                "clear history, keep system rules and skills",
+            ),
+            (
+                "/memory [edit|reset]",
+                "inspect or manage local personalization memory",
+            ),
+            (
+                "/persona",
+                "set preferred name, friendliness and explanation style",
+            ),
+            ("/<custom>", "run project/global commands/*.md templates"),
         ],
     ),
     (
         "Files & context",
         &[
-            ("/artifact [save <n>]", "files touched this session; save the transcript"),
+            (
+                "/artifact [save <n>]",
+                "files touched this session; save the transcript",
+            ),
             ("/context", "token capacity, system weight and headroom"),
-            ("/compact", "condense the transcript into a dense engineering brief"),
+            (
+                "/compact",
+                "condense the transcript into a dense engineering brief",
+            ),
             ("/copy", "copy the last response to the OS clipboard"),
             ("/diff", "coloured diff of staged and unstaged changes"),
             ("/open <file>", "open in $EDITOR, or preview it here"),
@@ -142,10 +194,20 @@ const SECTIONS: [(&str, &[(&str, &str)]); 6] = [
         "Tasks, planning & self-correction",
         &[
             ("/planning", "toggle blueprint-before-edit mode"),
-            ("/goal <description>", "autonomous loop until the build and tests pass"),
+            (
+                "/mode <plan|edit|yolo>",
+                "switch execution mode; Shift+Tab cycles modes",
+            ),
+            (
+                "/goal <description>",
+                "autonomous loop until the build and tests pass",
+            ),
             ("/rewind, /undo", "revert the most recent file mutation"),
             ("/tasks", "recurring automations and pending snapshots"),
-            ("/schedule [<n>s <prompt>]", "recurring automation; `cancel <n>` to stop"),
+            (
+                "/schedule [<n>s <prompt>]",
+                "recurring automation; `cancel <n>` to stop",
+            ),
             ("/grill-me [topic]", "interview me before writing code"),
         ],
     ),
@@ -153,31 +215,66 @@ const SECTIONS: [(&str, &[(&str, &str)]); 6] = [
         "Settings, system & MCP",
         &[
             ("/config", "prompt for gateway URL, model and read ceiling"),
-            ("/model [name]", "switch model on the fly (no arg lists them)"),
+            ("/api", "add a provider profile with a masked API key"),
+            (
+                "/model [name]",
+                "choose a quality-ranked model or user profile",
+            ),
             ("/mcp list|add|remove|test", "manage STDIO MCP servers"),
-            ("/permissions [mode]", "strict / balanced / full-vibe; no argument cycles"),
-            ("/theme [name]", "cycle Electric Cyan · Neon Amber · Emerald"),
+            (
+                "/permissions [mode]",
+                "strict / balanced / full-vibe; no argument cycles",
+            ),
+            (
+                "/theme [name]",
+                "cycle Electric Cyan · Neon Amber · Emerald",
+            ),
         ],
     ),
     (
         "Skills & self-improvement",
         &[
             ("/skills", "list loaded skills and which are active"),
-            ("/skills add <name> <path>", "ingest a skill markdown file or directory"),
-            ("/practice <skill>", "worked example driven by a skill's rules"),
+            (
+                "/skills add <name> <path>",
+                "ingest a skill markdown file or directory",
+            ),
+            (
+                "/commands",
+                "custom commands load from .pulse/commands and global commands",
+            ),
+            (
+                "/practice <skill>",
+                "worked example driven by a skill's rules",
+            ),
             ("/optimize", "measured performance and size pass"),
-            ("/review, /code-review", "multi-file correctness, security and test audit"),
-            ("/remember <rule>", "pin a rule into the project's learned skill"),
+            (
+                "/review, /code-review",
+                "multi-file correctness, security and test audit",
+            ),
+            (
+                "/remember <rule>",
+                "pin a rule into the project's learned skill",
+            ),
         ],
     ),
     (
         "Git & utilities",
         &[
             ("/status", "git status with changes highlighted"),
-            ("/commit [message]", "stage everything and commit conventionally"),
+            (
+                "/commit [message]",
+                "stage everything and commit conventionally",
+            ),
             ("/push, /pull", "remote synchronisation"),
-            ("/doctor", "gateway, git, browser and write-permission diagnostics"),
-            ("/usage, /cost", "turns, tokens and session telemetry"),
+            (
+                "/doctor",
+                "gateway, git, browser and write-permission diagnostics",
+            ),
+            (
+                "/usage, /cost",
+                "model quota, context, tokens and session cost",
+            ),
             ("/exit, /quit", "leave Pulse and print the summary"),
         ],
     ),
@@ -202,6 +299,7 @@ fn cmd_help(agent: &Agent) {
         ("Up / Down", "navigate input history"),
         ("Left / Right", "move the cursor"),
         ("Ctrl+C", "cancel the in-flight turn"),
+        ("Shift+Tab", "cycle Planning → Editing → YOLO modes"),
         ("Ctrl+D", "exit Pulse"),
     ] {
         let padded = format!("{key:<28}");
@@ -219,17 +317,21 @@ fn cmd_help(agent: &Agent) {
     row("api key", cfg.masked_key());
     row("persona", agent.persona.label().to_string());
     row("permissions", agent.ctx.mode.id().to_string());
-    row("plan mode", if agent.plan_mode { "on".into() } else { "off".into() });
+    row(
+        "plan mode",
+        if agent.plan_mode {
+            "on".into()
+        } else {
+            "off".into()
+        },
+    );
     row("theme", ui::palette().name.to_string());
     row("sandbox", cfg.project_root.display().to_string());
     row("mounted dirs", agent.ctx.extra_roots.len().to_string());
     row("tools", agent.tools.len().to_string());
     row("skills", agent.skills.all().len().to_string());
     row("mcp servers", agent.mcp.list().len().to_string());
-    row(
-        "max read",
-        ui::human_size(cfg.max_read_bytes),
-    );
+    row("max read", ui::human_size(cfg.max_read_bytes));
     let global = config::global_config_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(unavailable)".to_string());
@@ -239,6 +341,275 @@ fn cmd_help(agent: &Agent) {
 // ---------------------------------------------------------------------------
 // Workspace & agents
 // ---------------------------------------------------------------------------
+
+fn cmd_memory(args: &[&str], agent: &mut Agent) -> Result<()> {
+    match args.first().copied() {
+        Some("edit") => {
+            let files = [
+                agent.memory.profile_path(),
+                agent.memory.habits_path(),
+                agent.memory.facts_path(),
+            ];
+            open_memory_editor(&files)?;
+            agent.refresh_memory()?;
+            ui::success("Memory files reloaded into the active prompt.");
+        }
+        Some("reset") => {
+            let confirmed = dialoguer::Confirm::new()
+                .with_prompt("Clear profile, habits and durable memory facts?")
+                .default(false)
+                .interact()?;
+            if confirmed {
+                agent.memory.reset()?;
+                agent.refresh_memory()?;
+                ui::success("Local user memory and habit history cleared.");
+            } else {
+                ui::info("Memory reset cancelled.");
+            }
+        }
+        Some(other) => ui::warn(&format!(
+            "unknown /memory option `{other}` — use edit or reset"
+        )),
+        None => print_memory_dashboard(agent)?,
+    }
+    Ok(())
+}
+
+fn print_memory_dashboard(agent: &Agent) -> Result<()> {
+    let profile = agent.memory.load_profile()?;
+    let habits = agent.memory.load_habits()?;
+    let facts = agent.memory.load_facts()?;
+    println!("{}", ui::accent_bold("Local user memory"));
+    println!(
+        "  {}",
+        ui::muted(&format!(
+            "directory: {}",
+            agent.memory.directory().display()
+        ))
+    );
+    memory_row(
+        "preferred name",
+        profile.preferred_name.as_deref().unwrap_or("(not set)"),
+    );
+    println!("  {}:", ui::accent("communication"));
+    memory_row(
+        "friendliness",
+        profile
+            .communication_style
+            .friendliness
+            .as_deref()
+            .unwrap_or("(not set)"),
+    );
+    memory_row(
+        "verbosity",
+        profile
+            .communication_style
+            .verbosity
+            .as_deref()
+            .unwrap_or("(not set)"),
+    );
+    memory_row(
+        "language tone",
+        profile
+            .communication_style
+            .language_tone
+            .as_deref()
+            .unwrap_or("(not set)"),
+    );
+    if profile.role_and_skill_level.is_empty() {
+        memory_row("experience", "(not set)");
+    } else {
+        memory_row(
+            "experience",
+            &profile
+                .role_and_skill_level
+                .iter()
+                .map(|(domain, level)| format!("{domain}: {level}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    memory_row(
+        "favorite languages",
+        &joined_or_empty(&profile.tech_preferences.favorite_languages),
+    );
+    memory_row(
+        "preferred tools",
+        &joined_or_empty(&profile.tech_preferences.preferred_tools),
+    );
+    memory_row("likes", &joined_or_empty(&profile.likes_and_dislikes.likes));
+    memory_row(
+        "dislikes",
+        &joined_or_empty(&profile.likes_and_dislikes.dislikes),
+    );
+    println!("  {}:", ui::accent("detected habits"));
+    memory_row("active hours", &top_habits(&habits.active_hours));
+    memory_row("session openers", &top_habits(&habits.session_openers));
+    memory_row("starting modes", &top_habits(&habits.starting_modes));
+    memory_row("slash commands", &top_habits(&habits.slash_commands));
+    memory_row("tool workflows", &top_habits(&habits.common_workflows));
+    memory_row(
+        "average prompt",
+        &format!("{} characters", habits.average_prompt_chars),
+    );
+    if habits.project_history.is_empty() {
+        memory_row("project history", "(none recorded)");
+    } else {
+        println!("  {}:", ui::accent("recent projects"));
+        for project in habits.project_history.iter().take(5) {
+            let stack = if project.primary_stack.is_empty() {
+                "unknown stack".to_string()
+            } else {
+                project.primary_stack.join(", ")
+            };
+            println!(
+                "    {} · {} · {} session(s)",
+                project.workspace, stack, project.sessions
+            );
+            if !project.last_session_summary.is_empty() {
+                println!("      {}", ui::muted(&project.last_session_summary));
+            }
+        }
+    }
+    println!("  {}:", ui::accent("durable facts"));
+    let saved_facts = facts
+        .lines()
+        .filter(|line| line.trim_start().starts_with("- "))
+        .collect::<Vec<_>>();
+    if saved_facts.is_empty() {
+        memory_row("facts", "(none saved)");
+    } else {
+        for fact in saved_facts {
+            println!("    {fact}");
+        }
+    }
+    println!(
+        "  {}",
+        ui::muted("Use /memory edit to change files or /memory reset to clear all local memory.")
+    );
+    Ok(())
+}
+
+fn memory_row(label: &str, value: &str) {
+    println!("    {:<20} {}", ui::muted(label), value);
+}
+
+fn joined_or_empty(items: &[String]) -> String {
+    if items.is_empty() {
+        "(not set)".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
+fn top_habits(items: &std::collections::BTreeMap<String, u64>) -> String {
+    let mut sorted = items.iter().collect::<Vec<_>>();
+    sorted.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+    if sorted.is_empty() {
+        return "(not recorded)".to_string();
+    }
+    sorted
+        .into_iter()
+        .take(5)
+        .map(|(label, count)| format!("{label} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn open_memory_editor(files: &[PathBuf]) -> Result<()> {
+    let editor = std::env::var("EDITOR")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if let Some(editor) = editor {
+        let mut words = editor.split_whitespace();
+        let program = words.next().context("$EDITOR is empty")?;
+        let mut command = std::process::Command::new(program);
+        command.args(words).args(files);
+        let status = command
+            .status()
+            .with_context(|| format!("starting editor `{program}`"))?;
+        anyhow::ensure!(status.success(), "editor `{program}` exited with {status}");
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    let program = "notepad.exe";
+    #[cfg(not(windows))]
+    let program = if std::process::Command::new("nano")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        "nano"
+    } else {
+        "vi"
+    };
+    for file in files {
+        let status = std::process::Command::new(program)
+            .arg(file)
+            .status()
+            .with_context(|| format!("starting {program}"))?;
+        anyhow::ensure!(status.success(), "editor `{program}` exited with {status}");
+    }
+    Ok(())
+}
+
+fn cmd_persona(args: &[&str], agent: &mut Agent) -> Result<()> {
+    if !args.is_empty() {
+        ui::warn("usage: /persona");
+        return Ok(());
+    }
+    let mut profile = agent.memory.load_profile()?;
+    let name = dialoguer::Input::<String>::new()
+        .with_prompt("What should Pulse call you? (leave blank to clear)")
+        .default(profile.preferred_name.clone().unwrap_or_default())
+        .allow_empty(true)
+        .interact_text()?;
+    profile.preferred_name = (!name.trim().is_empty()).then(|| name.trim().to_string());
+
+    let friendliness = [
+        "Casual Friend",
+        "Sharp Peer",
+        "Formal Pro",
+        "Witty & Concise",
+    ];
+    let selected_friendliness = dialoguer::Select::new()
+        .with_prompt("Friendliness")
+        .items(&friendliness)
+        .default(match profile.communication_style.friendliness.as_deref() {
+            Some("casual-friendly") => 0,
+            Some("strictly-professional") => 2,
+            Some("witty-concise") => 3,
+            _ => 1,
+        })
+        .interact()?;
+    let verbosity = ["Concise", "Detailed", "Code-Only"];
+    let selected_verbosity = dialoguer::Select::new()
+        .with_prompt("Explanation style")
+        .items(&verbosity)
+        .default(match profile.communication_style.verbosity.as_deref() {
+            Some("detailed") => 1,
+            Some("code-first") => 2,
+            _ => 0,
+        })
+        .interact()?;
+    profile.communication_style = CommunicationStyle {
+        friendliness: Some(
+            [
+                "casual-friendly",
+                "balanced-peer",
+                "strictly-professional",
+                "witty-concise",
+            ][selected_friendliness]
+                .to_string(),
+        ),
+        verbosity: Some(["concise", "detailed", "code-first"][selected_verbosity].to_string()),
+        language_tone: profile.communication_style.language_tone,
+    };
+    agent.update_memory_profile(&profile)?;
+    ui::success("Persona preferences saved locally and applied to this session.");
+    Ok(())
+}
 
 fn cmd_add_dir(args: &[&str], agent: &mut Agent) {
     let Some(raw) = args.first() else {
@@ -259,7 +630,10 @@ fn cmd_add_dir(args: &[&str], agent: &mut Agent) {
         return;
     }
     if agent.add_root(absolute.clone()) {
-        ui::success(&format!("mounted {} into the workspace sandbox", absolute.display()));
+        ui::success(&format!(
+            "mounted {} into the workspace sandbox",
+            absolute.display()
+        ));
     } else if absolute == config::normalize_path(&agent.cfg.project_root) {
         ui::info("that is the project root — always available");
     } else {
@@ -293,9 +667,17 @@ fn cmd_agents(args: &[&str], agent: &mut Agent) {
 
     println!("{}", ui::accent_bold("Agent personas"));
     for persona in Persona::ALL {
-        let marker = if persona == agent.persona { ui::ok("●") } else { ui::muted("○") };
+        let marker = if persona == agent.persona {
+            ui::ok("●")
+        } else {
+            ui::muted("○")
+        };
         let padded = format!("{:<22}", persona.label());
-        println!("  {marker} {} {}", ui::accent(&padded), ui::muted(persona.describe()));
+        println!(
+            "  {marker} {} {}",
+            ui::accent(&padded),
+            ui::muted(persona.describe())
+        );
     }
     println!();
     ui::info(&format!(
@@ -352,7 +734,9 @@ fn cmd_artifact(args: &[&str], agent: &Agent) {
     println!("{}", ui::accent_bold("Artifacts touched this session"));
     for path in &agent.touched {
         let rel = ui::rel_path(&agent.cfg.project_root, path);
-        let size = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+        let size = std::fs::metadata(path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
         let state = if path.exists() { "" } else { " (deleted)" };
         let padded = format!("{:<44}", rel);
         println!(
@@ -374,7 +758,10 @@ fn cmd_context(agent: &Agent) {
     row("model", agent.cfg.model.clone());
     row(
         "window",
-        format!("≈{} tokens (assumed)", ui::human_count(conv.window() as u64)),
+        format!(
+            "≈{} tokens (assumed)",
+            ui::human_count(conv.window() as u64)
+        ),
     );
     row(
         "system prompt",
@@ -393,7 +780,10 @@ fn cmd_context(agent: &Agent) {
             ui::human_count((conv.body_bytes() / 4) as u64)
         ),
     );
-    row("loaded files", format!("{} touched this session", agent.touched.len()));
+    row(
+        "loaded files",
+        format!("{} touched this session", agent.touched.len()),
+    );
     row(
         "active skills",
         if agent.requested_skills.is_empty() {
@@ -457,7 +847,7 @@ async fn cmd_diff(agent: &Agent) {
     println!("{}", ui::accent_bold("Working-tree diff"));
     print_colored_diff(stat.trim_end());
     println!();
-    print_colored_diff(&diff.stdout);
+    ui::print_git_diff(&diff.stdout);
 }
 
 fn cmd_open(args: &[&str], agent: &Agent) {
@@ -486,13 +876,22 @@ fn cmd_open(args: &[&str], agent: &Agent) {
         let mut parts = editor.split_whitespace();
         let binary = parts.next().unwrap_or("vi");
         let extra: Vec<&str> = parts.collect();
-        match std::process::Command::new(binary).args(extra).arg(&path).status() {
+        match std::process::Command::new(binary)
+            .args(extra)
+            .arg(&path)
+            .status()
+        {
             Ok(_) => {
-                ui::info(&format!("closed {}", ui::rel_path(&agent.cfg.project_root, &path)));
+                ui::info(&format!(
+                    "closed {}",
+                    ui::rel_path(&agent.cfg.project_root, &path)
+                ));
                 return;
             }
             Err(e) => {
-                ui::error(&format!("could not launch `{editor}` ({e}) — previewing instead"));
+                ui::error(&format!(
+                    "could not launch `{editor}` ({e}) — previewing instead"
+                ));
             }
         }
     }
@@ -537,7 +936,11 @@ async fn cmd_goal(args: &[&str], agent: &mut Agent) {
 fn cmd_tasks(agent: &Agent) {
     println!("{}", ui::accent_bold("Tasks"));
     if agent.schedule.is_empty() {
-        println!("  {} {}", ui::muted("○"), ui::muted("no recurring automations"));
+        println!(
+            "  {} {}",
+            ui::muted("○"),
+            ui::muted("no recurring automations")
+        );
     } else {
         for (i, task) in agent.schedule.iter().enumerate() {
             println!(
@@ -554,11 +957,19 @@ fn cmd_tasks(agent: &Agent) {
     println!();
     println!("{}", ui::accent_bold("Undo stack (LIFO)"));
     if agent.ctx.snapshots.is_empty() {
-        println!("  {} {}", ui::muted("○"), ui::muted("no file mutations recorded"));
+        println!(
+            "  {} {}",
+            ui::muted("○"),
+            ui::muted("no file mutations recorded")
+        );
     } else {
         for snapshot in &agent.ctx.snapshots {
             let rel = ui::rel_path(&agent.cfg.project_root, snapshot.path());
-            let verb = if snapshot.is_creation() { "created" } else { "modified" };
+            let verb = if snapshot.is_creation() {
+                "created"
+            } else {
+                "modified"
+            };
             println!("  {} {} {}", ui::ok("●"), ui::accent(&rel), ui::muted(verb));
         }
     }
@@ -655,42 +1066,272 @@ fn cmd_config(agent: &mut Agent) {
     agent.set_max_read_bytes(max_read);
 
     match agent.cfg.save_global() {
-        Ok(path) => ui::success(&format!(
-            "configuration saved to {}",
-            path.display()
-        )),
+        Ok(path) => ui::success(&format!("configuration saved to {}", path.display())),
         Err(e) => ui::error(&format!("could not persist the configuration: {e:#}")),
     }
 }
 
+fn cmd_api(args: &[&str], agent: &mut Agent) {
+    if !args.is_empty() {
+        ui::warn("usage: /api");
+        return;
+    }
+
+    let providers = [
+        "OpenAI",
+        "Anthropic",
+        "Google Gemini",
+        "Groq",
+        "OpenRouter",
+        "Ollama / Custom OpenAI-Compatible Endpoint",
+    ];
+    let selected = match dialoguer::Select::new()
+        .with_prompt("Provider")
+        .items(&providers)
+        .default(0)
+        .interact()
+    {
+        Ok(selected) => selected,
+        Err(error) => {
+            ui::error(&format!("provider selection failed: {error}"));
+            return;
+        }
+    };
+
+    let (provider, default_url, default_model) = match selected {
+        0 => ("OpenAI", config::OPENAI_BASE_URL, config::OPENAI_MODEL),
+        1 => (
+            "Anthropic",
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-5",
+        ),
+        2 => (
+            "Google Gemini",
+            config::GEMINI_BASE_URL,
+            config::GEMINI_MODEL,
+        ),
+        3 => ("Groq", config::GROQ_BASE_URL, config::GROQ_MODEL),
+        4 => (
+            "OpenRouter",
+            config::OPENROUTER_BASE_URL,
+            config::OPENROUTER_MODEL,
+        ),
+        _ => (
+            "Custom OpenAI-compatible",
+            "http://localhost:11434/v1",
+            "qwen2.5-coder",
+        ),
+    };
+
+    let api_key = match dialoguer::Password::new()
+        .with_prompt("API key (input is hidden; optional for local/custom endpoints)")
+        .allow_empty_password(true)
+        .interact()
+    {
+        Ok(key) => key,
+        Err(error) => {
+            ui::error(&format!("API key input failed: {error}"));
+            return;
+        }
+    };
+    let base_url = match dialoguer::Input::<String>::new()
+        .with_prompt("API base URL")
+        .default(default_url.to_string())
+        .interact_text()
+    {
+        Ok(value) => value.trim().trim_end_matches('/').to_string(),
+        Err(error) => {
+            ui::error(&format!("Base URL input failed: {error}"));
+            return;
+        }
+    };
+    let model = match dialoguer::Input::<String>::new()
+        .with_prompt("Model ID")
+        .default(default_model.to_string())
+        .interact_text()
+    {
+        Ok(value) => value.trim().to_string(),
+        Err(error) => {
+            ui::error(&format!("model input failed: {error}"));
+            return;
+        }
+    };
+    let label = match dialoguer::Input::<String>::new()
+        .with_prompt("Display nickname")
+        .default(format!("{provider} · {model}"))
+        .interact_text()
+    {
+        Ok(value) => value.trim().to_string(),
+        Err(error) => {
+            ui::error(&format!("nickname input failed: {error}"));
+            return;
+        }
+    };
+
+    let profile = config::ModelProfile {
+        label,
+        provider: provider.to_string(),
+        api_key,
+        base_url,
+        model,
+    };
+    match config::save_model_profile(profile.clone()) {
+        Ok(()) => {
+            agent.apply_model_profile(&profile);
+            ui::success(&format!(
+                "saved and activated `{}` [User] in {}",
+                profile.label,
+                config::config_dir()
+                    .map(|dir| dir.join("models.json").display().to_string())
+                    .unwrap_or_else(|| "models.json".to_string())
+            ));
+        }
+        Err(error) => ui::error(&format!("could not save provider profile: {error:#}")),
+    }
+}
+
+fn model_tier(model: &str) -> (u8, &'static str) {
+    let model = model.to_ascii_lowercase();
+    if model.contains("opus")
+        || model.contains("o1")
+        || model.contains("o3")
+        || model.contains("o4")
+        || model.contains("gpt-5")
+        || model.contains("gemini-2.5-pro")
+    {
+        (0, "Flagship")
+    } else if model.contains("mini")
+        || model.contains("flash")
+        || model.contains("haiku")
+        || model.contains("8b")
+        || model.contains("instant")
+    {
+        (2, "Fast")
+    } else if model.contains("sonnet")
+        || model.contains("gpt-4o")
+        || model.contains("gemini-2.5")
+        || model.contains("deepseek-r1")
+    {
+        (1, "Balanced")
+    } else {
+        (1, "Balanced")
+    }
+}
+
 async fn cmd_model(args: &[&str], agent: &mut Agent) {
-    if args.is_empty() {
-        let spinner = ui::spinner("Fetching available models");
-        let models = crate::api::list_models(&agent.api).await;
-        spinner.finish_and_clear();
-        match models {
-            Ok(list) if !list.is_empty() => {
-                println!("{}", ui::accent_bold("Available models"));
-                for (id, owner) in list {
-                    let marker = if id == agent.cfg.model {
-                        ui::ok("●")
-                    } else {
-                        ui::muted("○")
-                    };
-                    println!("  {marker} {id} {}", ui::muted(&format!("({owner})")));
-                }
-                println!();
-                ui::info("switch with /model <name>");
-            }
-            Ok(_) => ui::warn("The router returned no models."),
-            Err(e) => ui::error(&format!("could not list models: {e:#}")),
+    let profiles = match config::model_profiles() {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            ui::error(&format!("could not load saved model profiles: {error:#}"));
+            return;
+        }
+    };
+
+    if !args.is_empty() {
+        let requested = args.join(" ");
+        if let Some(profile) = profiles
+            .iter()
+            .find(|profile| profile.label.eq_ignore_ascii_case(&requested))
+        {
+            agent.apply_model_profile(profile);
+            ui::success(&format!("model switched to `{}` [User]", profile.label));
+        } else {
+            agent.set_model(requested.clone());
+            ui::success(&format!("model switched to `{requested}`"));
         }
         return;
     }
 
-    let requested = args.join(" ");
-    agent.set_model(requested.clone());
-    ui::success(&format!("model switched to `{requested}`"));
+    let spinner = ui::spinner("Fetching available models");
+    let models = crate::api::list_models(&agent.api).await;
+    spinner.finish_and_clear();
+
+    let mut choices = Vec::<(String, Option<String>, String)>::new();
+    match models {
+        Ok(models) => {
+            for (id, _) in models {
+                if !choices.iter().any(|(existing, _, _)| existing == &id) {
+                    let (rank, tier) = model_tier(&id);
+                    choices.push((id.clone(), None, format!("{rank}:{id} [{tier}]")));
+                }
+            }
+        }
+        Err(error) if profiles.is_empty() => {
+            ui::error(&format!("could not list available models: {error:#}"));
+            return;
+        }
+        Err(error) => ui::warn(&format!("could not fetch remote models: {error:#}")),
+    }
+    for profile in profiles {
+        let (rank, _) = model_tier(&profile.model);
+        choices.push((
+            profile.model.clone(),
+            Some(profile.label.clone()),
+            format!("{rank}:{} [User]", profile.label),
+        ));
+    }
+    choices.sort_by(|left, right| left.2.cmp(&right.2));
+
+    if choices.is_empty() {
+        ui::warn("No available models were returned by the endpoint.");
+        return;
+    }
+    let items = choices
+        .iter()
+        .map(|(model, label, display)| {
+            let display = display
+                .split_once(':')
+                .map_or(display.as_str(), |(_, value)| value);
+            if label.is_none() && model == &agent.cfg.model {
+                format!("● {display}")
+            } else if label.as_deref() == agent.active_profile.as_deref() {
+                format!("● {display}")
+            } else {
+                format!("○ {display}")
+            }
+        })
+        .collect::<Vec<_>>();
+    match dialoguer::Select::new()
+        .with_prompt("Choose a model")
+        .items(&items)
+        .default(0)
+        .interact()
+    {
+        Ok(index) => {
+            let (model, label, _) = &choices[index];
+            if let Some(label) = label {
+                if let Some(profile) = config::model_profiles()
+                    .ok()
+                    .and_then(|profiles| profiles.into_iter().find(|p| p.label == *label))
+                {
+                    agent.apply_model_profile(&profile);
+                    ui::success(&format!("model switched to `{label}` [User]"));
+                }
+            } else {
+                agent.set_model(model.clone());
+                ui::success(&format!("model switched to `{model}`"));
+            }
+        }
+        Err(error) => ui::error(&format!("model selection failed: {error}")),
+    }
+}
+
+fn cmd_mode(args: &[&str], agent: &mut Agent) {
+    let Some(mode) = args.first() else {
+        ui::info(&format!(
+            "active execution mode: {}",
+            agent.execution_mode_label()
+        ));
+        return;
+    };
+    if agent.set_execution_mode(mode) {
+        ui::success(&format!(
+            "execution mode set to {}",
+            agent.execution_mode_label()
+        ));
+    } else {
+        ui::warn("usage: /mode <plan|edit|yolo>");
+    }
 }
 
 async fn cmd_mcp(args: &[&str], agent: &mut Agent) {
@@ -699,14 +1340,22 @@ async fn cmd_mcp(args: &[&str], agent: &mut Agent) {
             println!("{}", ui::accent_bold("MCP servers"));
             let servers = agent.mcp.list();
             if servers.is_empty() {
-                println!("  {} {}", ui::muted("○"), ui::muted("no servers registered"));
+                println!(
+                    "  {} {}",
+                    ui::muted("○"),
+                    ui::muted("no servers registered")
+                );
                 println!();
                 ui::info("add one with /mcp add <name> <command> [args...]");
                 return;
             }
             for server in servers {
                 let healthy = server.status == "connected";
-                let marker = if healthy { ui::ok("●") } else { ui::err_text("✖") };
+                let marker = if healthy {
+                    ui::ok("●")
+                } else {
+                    ui::err_text("✖")
+                };
                 println!(
                     "  {marker} {} — {} tool(s) · {} · {}",
                     ui::accent(&format!("{:<16}", server.name)),
@@ -728,9 +1377,7 @@ async fn cmd_mcp(args: &[&str], agent: &mut Agent) {
             };
             let name = cfg.name.clone();
             match agent.add_mcp_server(cfg).await {
-                Ok(count) => {
-                    ui::success(&format!("`{name}` connected — {count} tool(s) merged"))
-                }
+                Ok(count) => ui::success(&format!("`{name}` connected — {count} tool(s) merged")),
                 Err(e) => ui::error(&format!("could not start `{name}`: {e:#}")),
             }
         }
@@ -767,7 +1414,11 @@ async fn cmd_mcp(args: &[&str], agent: &mut Agent) {
                         );
                     }
                     if templates.is_empty() {
-                        println!("  {} {}", ui::muted("○"), ui::muted("no resource templates"));
+                        println!(
+                            "  {} {}",
+                            ui::muted("○"),
+                            ui::muted("no resource templates")
+                        );
                     } else {
                         for template in templates {
                             println!("  {} {}", ui::muted("○"), ui::muted(&template));
@@ -786,7 +1437,11 @@ fn cmd_permissions(args: &[&str], agent: &mut Agent) {
         match Permission::from_name(name) {
             Some(mode) => {
                 agent.set_permission(mode);
-                ui::success(&format!("permissions → {} ({})", mode.id(), mode.describe()));
+                ui::success(&format!(
+                    "permissions → {} ({})",
+                    mode.id(),
+                    mode.describe()
+                ));
             }
             None => ui::warn(&format!(
                 "unknown mode `{name}` — try strict, balanced or full-vibe"
@@ -798,7 +1453,11 @@ fn cmd_permissions(args: &[&str], agent: &mut Agent) {
     // No argument: cycling matches the shift+tab gesture in the guide ribbon.
     let mode = agent.ctx.mode.cycle();
     agent.set_permission(mode);
-    ui::success(&format!("permissions → {} ({})", mode.id(), mode.describe()));
+    ui::success(&format!(
+        "permissions → {} ({})",
+        mode.id(),
+        mode.describe()
+    ));
 }
 
 fn cmd_theme(args: &[&str], agent: &mut Agent) {
@@ -881,7 +1540,11 @@ fn cmd_skills(args: &[&str], agent: &mut Agent) {
     for skill in skills {
         let on = active.contains(&skill.name);
         let marker = if on { ui::ok("●") } else { ui::muted("○") };
-        let origin = if skill.project_local { "project" } else { "global" };
+        let origin = if skill.project_local {
+            "project"
+        } else {
+            "global"
+        };
         println!(
             "  {marker} {} {}",
             ui::accent(&format!("{:<20}", skill.name)),
@@ -895,7 +1558,11 @@ fn cmd_skills(args: &[&str], agent: &mut Agent) {
     }
     println!();
     for dir in agent.skills.dirs() {
-        println!("  {} {}", ui::muted("dir"), ui::muted(&dir.display().to_string()));
+        println!(
+            "  {} {}",
+            ui::muted("dir"),
+            ui::muted(&dir.display().to_string())
+        );
     }
     println!();
     ui::info("ingest more with /skills add <name> <path>");
@@ -1144,7 +1811,11 @@ async fn cmd_git_remote(direction: &str, agent: &Agent) {
         ui::error("not a git repository (or git is not installed).");
         return;
     }
-    let command = if direction == "push" { "git push" } else { "git pull --rebase" };
+    let command = if direction == "push" {
+        "git push"
+    } else {
+        "git pull --rebase"
+    };
     let spinner = ui::spinner(&format!("git {direction}"));
     let result = shell::execute(command, 300, &root, false).await;
     spinner.finish_and_clear();
@@ -1171,7 +1842,11 @@ async fn cmd_git_remote(direction: &str, agent: &Agent) {
 async fn cmd_doctor(agent: &Agent) {
     println!("{}", ui::accent_bold("Pulse doctor"));
     let report = |ok: bool, label: &str, detail: String| {
-        let marker = if ok { ui::ok("✔") } else { ui::err_text("✖") };
+        let marker = if ok {
+            ui::ok("✔")
+        } else {
+            ui::err_text("✖")
+        };
         println!("  {marker} {:<16} {}", label, detail);
     };
 
@@ -1179,7 +1854,11 @@ async fn cmd_doctor(agent: &Agent) {
     match agent.api.probe().await {
         Ok(status) => {
             let healthy = status.starts_with("online");
-            report(healthy, "gateway", format!("{} · {}", agent.cfg.base_url, status));
+            report(
+                healthy,
+                "gateway",
+                format!("{} · {}", agent.cfg.base_url, status),
+            );
         }
         Err(e) => report(false, "gateway", format!("{} · {e}", agent.cfg.base_url)),
     }
@@ -1443,7 +2122,8 @@ mod tests {
 
     #[test]
     fn commit_messages_are_cleaned() {
-        let cleaned = clean_commit_message("```text\nfeat(cli): add /doctor\n\n- checks gateway\n```");
+        let cleaned =
+            clean_commit_message("```text\nfeat(cli): add /doctor\n\n- checks gateway\n```");
         assert_eq!(cleaned, "feat(cli): add /doctor\n\n- checks gateway");
     }
 
@@ -1451,5 +2131,12 @@ mod tests {
     fn commands_are_detected() {
         assert!(is_command("  /help"));
         assert!(!is_command("help me"));
+    }
+
+    #[test]
+    fn model_tiers_put_lightweight_models_after_balanced_models() {
+        assert_eq!(model_tier("claude-opus-4"), (0, "Flagship"));
+        assert_eq!(model_tier("gpt-4o"), (1, "Balanced"));
+        assert_eq!(model_tier("gpt-4o-mini"), (2, "Fast"));
     }
 }

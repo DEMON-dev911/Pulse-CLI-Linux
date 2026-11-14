@@ -1,10 +1,8 @@
 //! # Pulse — terminal presentation layer
 //!
-//! Everything the user sees funnels through this module: the typographic
-//! `PULSE` wordmark, the reverse-video input band, the animated neon-cyan
-//! thinking spinner (rotating flavor verbs + glowing wave dots), streamed
-//! assistant output, coloured tool cards and the per-turn `✻ Brewed for …`
-//! footer.
+//! Everything the user sees funnels through this module: the pixel-block
+//! `PULSE` wordmark, the highlighted input band, action-specific spinner,
+//! terminal-formatted Markdown, coloured tool cards and turn footer.
 //!
 //! Colour is emitted as **24-bit truecolor ANSI** (`\x1b[38;2;r;g;bm`) and is
 //! suppressed automatically when stdout is not a terminal or `NO_COLOR` is set,
@@ -12,7 +10,7 @@
 
 pub mod diff;
 
-pub use diff::print_diff;
+pub use diff::{print_diff, print_git_diff};
 
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -20,7 +18,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crossterm::style::Color;
+use crossterm::style::{
+    Attribute, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
 use indicatif::{ProgressBar, ProgressStyle};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::{AppConfig, ProviderStatus};
 
@@ -28,6 +31,13 @@ use crate::config::{AppConfig, ProviderStatus};
 const CARD_WIDTH: usize = 62;
 /// Column at which the banner's second column starts.
 const LABEL_W: usize = 5;
+const SLATE: (u8, u8, u8) = (22, 27, 34);
+const BORDER: (u8, u8, u8) = (34, 75, 89);
+const CYAN: (u8, u8, u8) = (56, 189, 248);
+const EMERALD: (u8, u8, u8) = (74, 222, 128);
+const CORAL: (u8, u8, u8) = (248, 113, 113);
+const OFF_WHITE: (u8, u8, u8) = (230, 237, 243);
+const MUTED: (u8, u8, u8) = (139, 148, 158);
 
 /// Render a multi-line block through one locked, buffered stdout handle so the
 /// entire block reaches the terminal in a single write instead of one syscall
@@ -67,11 +77,11 @@ pub const DEFAULT_THEME: &str = "Electric Cyan";
 pub const THEMES: [Palette; 3] = [
     Palette {
         name: "Electric Cyan",
-        accent: (0, 229, 255),
-        dim: (77, 208, 225),
-        ok: (0, 230, 118),
+        accent: CYAN,
+        dim: MUTED,
+        ok: EMERALD,
         warn: (255, 214, 0),
-        err: (255, 23, 68),
+        err: CORAL,
     },
     Palette {
         name: "Neon Amber",
@@ -123,17 +133,83 @@ pub fn cycle_theme() -> &'static str {
 // ---------------------------------------------------------------------------
 
 const RESET: &str = "\x1b[0m";
-const DIM_GREY: &str = "\x1b[90m";
 
 fn colors_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
-    })
+    *ENABLED
+        .get_or_init(|| std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal())
 }
 
 fn fg(rgb: (u8, u8, u8)) -> String {
     format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2)
+}
+
+fn rgb_color((r, g, b): (u8, u8, u8)) -> Color {
+    Color::Rgb { r, g, b }
+}
+
+pub(super) fn truncate_cells(text: &str, max_width: usize) -> String {
+    let mut output = String::new();
+    let mut width = 0;
+    for character in text.chars() {
+        let character = match character {
+            '\t' => ' ',
+            '\r' | '\n' => continue,
+            character if character.is_control() => continue,
+            character => character,
+        };
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if width + character_width > max_width {
+            break;
+        }
+        output.push(character);
+        width += character_width;
+    }
+    output
+}
+
+pub(super) fn terminal_width() -> usize {
+    crossterm::terminal::size()
+        .map(|(width, _)| width as usize)
+        .unwrap_or(80)
+        .max(32)
+}
+
+pub(super) fn surface_line(content: &str, visible_width: usize, width: usize) -> String {
+    let inner_width = width.saturating_sub(2);
+    let padding = inner_width.saturating_sub(visible_width.min(inner_width));
+    if colors_enabled() {
+        format!(
+            "{}{}{}{}{}{}{}",
+            paint("│", BORDER),
+            SetBackgroundColor(rgb_color(SLATE)),
+            SetForegroundColor(rgb_color(OFF_WHITE)),
+            content,
+            " ".repeat(padding),
+            ResetColor,
+            paint("│", BORDER)
+        )
+    } else {
+        format!("│{content}{}│", " ".repeat(padding))
+    }
+}
+
+pub(super) fn top_border(width: usize) -> String {
+    format!(
+        "{}{}{}",
+        paint("╭", BORDER),
+        paint(&"─".repeat(width.saturating_sub(2)), BORDER),
+        paint("╮", BORDER)
+    )
+}
+
+pub(super) fn bottom_border(width: usize) -> String {
+    format!(
+        "{}{}{}",
+        paint("╰", BORDER),
+        paint(&"─".repeat(width.saturating_sub(2)), BORDER),
+        paint("╯", BORDER)
+    )
 }
 
 /// Wrap `s` in a truecolor foreground escape (no-op when colour is disabled).
@@ -157,7 +233,7 @@ pub fn dim(s: &str) -> String {
     if !colors_enabled() {
         return s.to_string();
     }
-    format!("{DIM_GREY}{s}{RESET}")
+    paint(s, MUTED)
 }
 
 // ---------------------------------------------------------------------------
@@ -207,8 +283,40 @@ pub fn info(msg: &str) {
     println!("{} {}", accent_bold("▸"), msg);
 }
 
+pub fn print_personalized_greeting(name: &str, friendliness: &str) {
+    let greeting = match friendliness {
+        "casual-friendly" => format!("Welcome back, {name}! What are we working on?"),
+        "strictly-professional" => format!("Welcome back, {name}. Ready when you are."),
+        "witty-concise" => format!("Hey {name} — let's make it work."),
+        _ => format!("Welcome back, {name}. What would you like to tackle?"),
+    };
+    println!("  {}", muted(&greeting));
+}
+
 pub fn success(msg: &str) {
-    println!("{} {}", ok("✔"), msg);
+    println!("{} {}", ok("✓"), msg);
+}
+
+/// Format a detected loopback preview URL as a concise success row.
+pub fn local_preview_status(line: &str) -> Option<String> {
+    let start = [
+        "http://localhost",
+        "https://localhost",
+        "http://127.0.0.1",
+        "https://127.0.0.1",
+    ]
+    .iter()
+    .filter_map(|prefix| line.find(prefix))
+    .min()?;
+    let url = line[start..]
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(['.', ',', ';', ')', ']']);
+    Some(format!(
+        "{} Local preview ready at {}",
+        ok("✓"),
+        paint(url, CYAN)
+    ))
 }
 
 pub fn warn(msg: &str) {
@@ -297,7 +405,13 @@ pub fn git_branch(root: &Path) -> Option<String> {
     let content = content.trim();
     if let Some(reference) = content.strip_prefix("ref:") {
         let reference = reference.trim();
-        Some(reference.rsplit('/').next().unwrap_or(reference).to_string())
+        Some(
+            reference
+                .rsplit('/')
+                .next()
+                .unwrap_or(reference)
+                .to_string(),
+        )
     } else if !content.is_empty() {
         Some(format!("detached@{}", &content[..content.len().min(7)]))
     } else {
@@ -321,36 +435,278 @@ fn status_badge(detail: &str) -> String {
     }
 }
 
-/// The multi-line FIGlet wordmark, painted in the primary accent (Electric Cyan
-/// `#00E5FF` on the default theme).
-const PULSE_LOGO: &str = r"____  _   _ _     ____  _____
-|  _ \| | | | |   / ___|| ____|
-| |_) | | | | |   \___ \|  _|
-|  __/| |_| | |___ ___) | |___|
-|_|    \___/|_____|____/|_____|";
+const BANNER_ART: [&str; 6] = [
+    "██████╗ ██╗   ██╗██╗     ███████╗███████╗",
+    "██╔══██╗██║   ██║██║     ██╔════╝██╔════╝",
+    "██████╔╝██║   ██║██║     ███████╗█████╗",
+    "██╔═══╝ ██║   ██║██║     ╚════██║██╔══╝",
+    "██║     ╚██████╔╝███████╗███████║███████╗",
+    "╚═╝      ╚═════╝ ╚══════╝╚══════╝╚══════╝",
+];
 
-/// Print the typographic startup banner.
+const BANNER_MIN_TERMINAL_WIDTH: usize = 58;
+
+fn banner_layout(width: Option<u16>) -> (usize, bool) {
+    let Some(width) = width.filter(|width| *width > 0) else {
+        return (80, false);
+    };
+    let width = width as usize;
+    (width, width < BANNER_MIN_TERMINAL_WIDTH)
+}
+
+fn banner_rgb(column: usize, width: usize) -> Color {
+    let stops = [
+        (0.0, (56u8, 189u8, 248u8)),
+        (0.35, (56, 189, 248)),
+        (0.72, (0, 95, 135)),
+        (1.0, (0, 135, 175)),
+    ];
+    let progress = column as f32 / width.saturating_sub(1).max(1) as f32;
+    let ((start_pos, start), (end_pos, end)) = stops
+        .windows(2)
+        .find_map(|pair| {
+            let ((start_pos, start), (end_pos, end)) = (pair[0], pair[1]);
+            (progress <= end_pos).then_some(((start_pos, start), (end_pos, end)))
+        })
+        .unwrap_or((stops[2], stops[3]));
+    let local = ((progress - start_pos) / (end_pos - start_pos)).clamp(0.0, 1.0);
+    let interpolate = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * local).round() as u8;
+    Color::Rgb {
+        r: interpolate(start.0, end.0),
+        g: interpolate(start.1, end.1),
+        b: interpolate(start.2, end.2),
+    }
+}
+
+fn dim_banner_rgb(color: Color) -> Color {
+    match color {
+        Color::Rgb { r, g, b } => Color::Rgb {
+            r: (r as f32 * 0.38).round() as u8,
+            g: (g as f32 * 0.38).round() as u8,
+            b: (b as f32 * 0.38).round() as u8,
+        },
+        other => other,
+    }
+}
+
+fn pixel_banner() -> Vec<Vec<char>> {
+    let width = BANNER_ART
+        .iter()
+        .map(|row| row.chars().count())
+        .max()
+        .unwrap_or_default();
+    let mut rows = BANNER_ART
+        .iter()
+        .map(|row| {
+            let mut chars = row.chars().collect::<Vec<_>>();
+            chars.resize(width, ' ');
+            chars
+        })
+        .collect::<Vec<_>>();
+
+    for y in (1..rows.len()).rev() {
+        for x in (1..width).rev() {
+            if rows[y][x] == ' ' && rows[y - 1][x - 1] != ' ' && (x + y) % 3 == 0 {
+                rows[y][x] = if (x + y) % 2 == 0 { '▒' } else { '░' };
+            }
+        }
+    }
+    rows
+}
+
+fn banner_glitch_marks(
+    row: usize,
+    width: usize,
+    art_start: usize,
+    art_width: usize,
+) -> Vec<(usize, char)> {
+    let art_end = art_start + art_width;
+    let left = |offset: usize| art_start.saturating_sub(offset);
+    let right = |offset: usize| (art_end + offset).min(width.saturating_sub(1));
+    let far_right = width.saturating_sub(2 + row % 3);
+    let marks = match row {
+        0 => vec![(1, '.'), (left(4), '·'), (right(3), '_'), (far_right, '.')],
+        1 => vec![
+            (width.saturating_sub(5), '░'),
+            (left(7), '_'),
+            (right(6), '.'),
+            (far_right, '·'),
+        ],
+        2 => vec![(2, '·'), (left(3), '.'), (right(4), '░'), (far_right, '-')],
+        3 => vec![
+            (width.saturating_sub(8), '.'),
+            (left(6), '-'),
+            (right(2), '_'),
+            (far_right, '▫'),
+        ],
+        4 => vec![(3, '_'), (left(2), '░'), (right(5), '.'), (far_right, '·')],
+        _ => vec![(1, '.'), (left(5), '·'), (right(3), '-'), (far_right, '_')],
+    };
+    marks
+        .into_iter()
+        .filter(|(column, _)| *column < width && (*column < art_start || *column >= art_end))
+        .collect()
+}
+
+fn banner_rgb_is_shadow(character: char) -> bool {
+    matches!(character, '▒' | '░' | '.' | '▫' | '_' | '-')
+}
+
+fn write_banner_char(out: &mut dyn Write, character: char, color: Color, colored: bool) {
+    if colored {
+        if let Color::Rgb { r, g, b } = color {
+            let _ = write!(out, "\x1b[38;2;{r};{g};{b}m{character}{RESET}");
+            return;
+        }
+    }
+    let _ = write!(out, "{character}");
+}
+
+fn write_banner_block(out: &mut dyn Write, character: char, color: Color, colored: bool) {
+    if colored {
+        if let Color::Rgb { r, g, b } = color {
+            let _ = write!(out, "\x1b[1m\x1b[38;2;{r};{g};{b}m{character}{RESET}");
+            return;
+        }
+    }
+    let _ = write!(out, "{character}");
+}
+
+fn write_compact_banner(out: &mut dyn Write, terminal_width: usize, colored: bool) {
+    let text = "> PULSE";
+    let indent = if terminal_width >= text.chars().count() + 2 {
+        2
+    } else {
+        0
+    };
+    let visible = terminal_width
+        .saturating_sub(indent)
+        .min(text.chars().count());
+    let _ = write!(out, "{}", " ".repeat(indent));
+    for (column, character) in text.chars().take(visible).enumerate() {
+        write_banner_char(
+            out,
+            character,
+            banner_rgb(column, text.chars().count()),
+            colored,
+        );
+    }
+    let _ = writeln!(out);
+}
+
+fn write_pixel_banner(out: &mut dyn Write, terminal_width: usize, colored: bool) {
+    let artwork = pixel_banner();
+    let artwork_width = artwork.first().map_or(0, Vec::len);
+    let width = terminal_width.max(artwork_width);
+    let indent = width.saturating_sub(artwork_width) / 2;
+    for (row_index, row) in artwork.into_iter().enumerate() {
+        let mut line = vec![' '; width];
+        line[indent..indent + artwork_width].copy_from_slice(&row);
+        for (column, character) in banner_glitch_marks(row_index, width, indent, artwork_width) {
+            line[column] = character;
+        }
+        for (column, character) in line.into_iter().enumerate() {
+            let color = banner_rgb(column, width);
+            let color = if banner_rgb_is_shadow(character) {
+                dim_banner_rgb(color)
+            } else {
+                color
+            };
+            if character != ' ' && !banner_rgb_is_shadow(character) {
+                write_banner_block(out, character, color, colored);
+            } else {
+                write_banner_char(out, character, color, colored);
+            }
+        }
+        let _ = writeln!(out);
+    }
+}
+
+fn write_centered_tagline(out: &mut dyn Write, terminal_width: usize, colored: bool) {
+    let left = "─── /// ───";
+    let right = "─── \\\\\\ ───";
+    let tagline = "Autonomous Terminal Coding Runtime  •  v2.0.0";
+    if tagline.chars().count() + 2 > terminal_width {
+        return;
+    }
+    let full_width = left.chars().count() + right.chars().count() + tagline.chars().count() + 4;
+    let show_sides = full_width <= terminal_width;
+    let content_width = if show_sides {
+        full_width
+    } else {
+        tagline.chars().count()
+    };
+    let _ = write!(
+        out,
+        "{}",
+        " ".repeat(terminal_width.saturating_sub(content_width) / 2)
+    );
+    if show_sides {
+        write_banner_accent(out, left, colored);
+        let _ = write!(out, " ");
+    }
+
+    if colored {
+        let _ = write!(out, "\x1b[90mAutonomous ");
+        let _ = write!(out, "\x1b[38;2;0;229;255mTerminal Coding");
+        let _ = write!(out, "\x1b[90m Runtime  •  v2.0.0\x1b[0m");
+    } else {
+        let _ = write!(out, "{tagline}");
+    }
+    if show_sides {
+        let _ = write!(out, " ");
+        write_banner_accent(out, right, colored);
+    }
+    let _ = writeln!(out);
+}
+
+fn write_banner_accent(out: &mut dyn Write, text: &str, colored: bool) {
+    for character in text.chars() {
+        write_banner_char(
+            out,
+            character,
+            Color::Rgb {
+                r: 0,
+                g: 229,
+                b: 255,
+            },
+            colored,
+        );
+    }
+}
+
+fn write_banner_anchor(out: &mut dyn Write, terminal_width: usize, colored: bool) {
+    let anchor = "─────── ✦ ───────";
+    if terminal_width < anchor.chars().count() {
+        return;
+    }
+    let _ = write!(
+        out,
+        "{}",
+        " ".repeat(terminal_width.saturating_sub(anchor.chars().count()) / 2)
+    );
+    write_banner_accent(out, anchor, colored);
+    let _ = writeln!(out);
+}
+
+/// Print the responsive pixel-block startup banner.
 ///
 /// ```text
-///   ____  _   _ _     ____  _____
-///   |  _ \| | | | |   / ___|| ____|
-///   | |_) | | | | |   \___ \|  _|
-///   |  __/| |_| | |___ ___) | |___|
-///   |_|    \___/|_____|____/|_____|
-///   Autonomous Terminal Coding Runtime · v0.2.0
+///   (six-row cyberpunk pixel-block wordmark on wide terminals)
+///   ─── /// ───  Autonomous Terminal Coding Runtime  •  v2.0.0  ─── \\\ ───
 ///
-///   active   Gemini (gemini-2.5-flash) online (200) · 84ms  [FreeLLMAPI offline -> switched to Gemini]
+///   active   gemini-2.5-flash online (200) · 84ms  [provider fallback active]
 ///   url      https://generativelanguage.googleapis.com/v1beta/openai
 ///   cwd      /Users/workspace/project
 ///   branch   main · stack Rust · theme Electric Cyan
 /// ```
-pub fn print_banner(cfg: &AppConfig, status: &ProviderStatus) {
+pub fn print_banner(cfg: &AppConfig, status: &ProviderStatus, project_context: bool) {
     let branch = git_branch(&cfg.project_root).unwrap_or_else(|| "no-git".to_string());
     let stacks = detect_stack(&cfg.project_root).join(", ");
     let label = |name: &str| accent(&format!("{name:<width$}", width = LABEL_W));
 
-    // Active provider: `Gemini (gemini-2.5-flash) · online (200) · 84ms [note]`.
-    let model = format!("{} ({})", status.label, status.model);
+    // Display only the configured model identifier, never the provider label.
+    let model = status.model.clone();
     let latency = if status.latency_ms > 0 {
         dim(&format!(" · {}ms", status.latency_ms))
     } else {
@@ -362,20 +718,20 @@ pub fn print_banner(cfg: &AppConfig, status: &ProviderStatus) {
         .map(|n| format!(" {}", warn_text(&format!("[{n}]"))))
         .unwrap_or_default();
 
+    let (terminal_width, compact) =
+        banner_layout(crossterm::terminal::size().ok().map(|(width, _)| width));
+    let colored = colors_enabled();
+
     render_block(|out| {
         let _ = writeln!(out);
-        for line in PULSE_LOGO.lines() {
-            let _ = writeln!(out, "  {}", accent_bold(line));
+        if compact {
+            write_compact_banner(out, terminal_width, colored);
+        } else {
+            write_pixel_banner(out, terminal_width, colored);
         }
-        let _ = writeln!(
-            out,
-            "  {}",
-            dim(&format!(
-                "Autonomous Terminal Coding Runtime · v{}",
-                env!("CARGO_PKG_VERSION")
-            ))
-        );
         let _ = writeln!(out);
+        write_centered_tagline(out, terminal_width, colored);
+        write_banner_anchor(out, terminal_width, colored);
 
         let _ = writeln!(
             out,
@@ -395,8 +751,14 @@ pub fn print_banner(cfg: &AppConfig, status: &ProviderStatus) {
             out,
             "  {}  {}",
             label("branch"),
-            dim(&format!("{branch} · stack {stacks} · theme {}", palette().name))
+            dim(&format!(
+                "{branch} · stack {stacks} · theme {}",
+                palette().name
+            ))
         );
+        if project_context {
+            let _ = writeln!(out, "  {}", dim("project context · PULSE.md active"));
+        }
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -413,29 +775,77 @@ pub fn print_banner(cfg: &AppConfig, status: &ProviderStatus) {
 
 /// The line-editor prompt: a cyan `❯` glyph.
 pub fn prompt_string(_cfg: &AppConfig) -> String {
-    format!("{} ", accent_bold("❯"))
+    if colors_enabled() {
+        format!(
+            "{}{}{}▎{}{}{} > {}{}{}",
+            SetBackgroundColor(rgb_color(SLATE)),
+            SetForegroundColor(rgb_color(CYAN)),
+            SetAttribute(Attribute::Bold),
+            SetAttribute(Attribute::Reset),
+            SetBackgroundColor(rgb_color(SLATE)),
+            SetForegroundColor(rgb_color(OFF_WHITE)),
+            ResetColor,
+            SetAttribute(Attribute::Reset),
+            SetBackgroundColor(rgb_color(SLATE))
+        )
+    } else {
+        "▎ > ".to_string()
+    }
 }
 
-/// Echo a submitted query inside a full-width reverse-video band.
+/// Echo a submitted query on a slate surface without wrapping past terminal width.
 pub fn print_input_band(query: &str) {
-    if !colors_enabled() {
-        println!("❯ {query}");
-        return;
+    let width = crossterm::terminal::size()
+        .map(|(columns, _)| columns as usize)
+        .unwrap_or(80);
+    let prefix = "▎ > ";
+    let available = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
+    let query = query
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(|line| truncate_cells(line, available))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let query_lines = query.split("\r\n").collect::<Vec<_>>();
+    for (index, line) in query_lines.iter().enumerate() {
+        let current_prefix = if index == 0 { prefix } else { "  " };
+        let row_width = UnicodeWidthStr::width(current_prefix) + UnicodeWidthStr::width(*line);
+        let padding = width.saturating_sub(row_width);
+        if colors_enabled() {
+            print!(
+                "{}{}{}{}{}{}{}{}{}",
+                SetBackgroundColor(rgb_color(SLATE)),
+                SetForegroundColor(rgb_color(CYAN)),
+                SetAttribute(Attribute::Bold),
+                current_prefix,
+                SetAttribute(Attribute::Reset),
+                SetForegroundColor(rgb_color(OFF_WHITE)),
+                line,
+                " ".repeat(padding),
+                ResetColor
+            );
+        } else {
+            print!("{current_prefix}{line}{}", " ".repeat(padding));
+        }
+        print!("\r\n");
     }
-    println!(
-        "\x1b[48;5;236m {}\x1b[48;5;236m\x1b[1m\x1b[97m {} \x1b[K{RESET}",
-        paint_bold("❯", palette().accent),
-        query
-    );
 }
 
 /// The guide ribbon rendered under the input band.
-pub fn print_ribbon(vibe: bool) {
-    let mode = if vibe { "auto mode on" } else { "auto mode off" };
+pub fn print_ribbon(vibe: bool, messages: usize, weight_bytes: usize, execution_mode: &str) {
+    let auto_mode = if vibe {
+        "auto mode on"
+    } else {
+        "auto mode off"
+    };
     println!(
         "{}",
-        dim(&format!("  ▸▸ {mode} (shift+tab to cycle) · esc to interrupt"))
+        dim(&format!(
+            "  >> {auto_mode} · execution [{execution_mode}] · Shift+Tab to cycle · Esc to interrupt"
+        ))
     );
+    print_context_gauge(weight_bytes, messages);
 }
 
 /// A dimmed hint line.
@@ -447,10 +857,12 @@ pub fn print_hint(msg: &str) {
 // Assistant stream rendering
 // ---------------------------------------------------------------------------
 
-/// Renders streamed assistant prose with a leading cyan bullet and a clean
-/// three-space indent on every continuation line.
+/// Renders streamed assistant prose with a leading cyan bullet and a two-space
+/// indent on every continuation line.
 pub struct StreamRenderer {
     started: bool,
+    rendered: bool,
+    line: String,
 }
 
 impl Default for StreamRenderer {
@@ -461,7 +873,11 @@ impl Default for StreamRenderer {
 
 impl StreamRenderer {
     pub fn new() -> Self {
-        Self { started: false }
+        Self {
+            started: false,
+            rendered: false,
+            line: String::new(),
+        }
     }
 
     /// Whether any output has been written yet.
@@ -471,34 +887,332 @@ impl StreamRenderer {
 
     /// Append a streamed chunk.
     pub fn push(&mut self, chunk: &str) {
-        let mut out = String::new();
+        if !chunk.is_empty() {
+            self.started = true;
+        }
         for ch in chunk.chars() {
-            if !self.started {
-                out.push_str(&format!("{} ", accent_bold("●")));
-                if colors_enabled() {
-                    out.push_str("\x1b[97m");
-                }
-                self.started = true;
-            }
             if ch == '\n' {
-                out.push('\n');
-                out.push_str("   ");
-            } else {
-                out.push(ch);
+                self.render_line(true);
+            } else if ch != '\r' {
+                self.line.push(ch);
             }
         }
-        print!("{out}");
         let _ = std::io::stdout().flush();
+    }
+
+    fn render_line(&mut self, newline: bool) {
+        if !self.rendered {
+            print!("\r\x1b[2K");
+        }
+        let terminal_width = crossterm::terminal::size()
+            .map(|(width, _)| width as usize)
+            .unwrap_or(80);
+        let wrap_width = terminal_width.saturating_sub(4).max(1);
+        let wrapped = wrap_markdown_line(&self.line, wrap_width);
+        let prefix = if !self.rendered {
+            format!("  {} ", accent_bold("●"))
+        } else {
+            "  ".to_string()
+        };
+        for (index, line) in wrapped.iter().enumerate() {
+            if index > 0 {
+                print!("\r\n  ");
+            }
+            if index == 0 {
+                print!("{prefix}");
+            }
+            print!("{line}");
+        }
+        if newline {
+            print!("\r\n");
+        }
+        if !self.rendered {
+            self.rendered = true;
+        }
+        self.line.clear();
     }
 
     /// Terminate the assistant block, restoring the default foreground.
     pub fn finish(&mut self) {
-        if self.started {
+        if !self.started {
+            return;
+        }
+        if !self.line.is_empty() {
+            self.render_line(false);
+            print!("\r\n");
+        }
+        if self.rendered {
             if colors_enabled() {
                 print!("{RESET}");
             }
-            println!();
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownStyle {
+    Plain,
+    Bold,
+    Italic,
+    Code,
+    Heading,
+    Dim,
+}
+
+#[cfg(test)]
+fn render_markdown_line(line: &str) -> String {
+    markdown_segments(line)
+        .into_iter()
+        .map(|(text, style)| {
+            let mut rendered = String::new();
+            append_markdown_segment(&mut rendered, &text, style);
+            rendered
+        })
+        .collect()
+}
+
+fn wrap_markdown_line(line: &str, max_width: usize) -> Vec<String> {
+    let segments = markdown_segments(line);
+    let mut words: Vec<(Vec<(String, MarkdownStyle)>, usize)> = Vec::new();
+    let mut parts: Vec<(String, MarkdownStyle)> = Vec::new();
+    let mut part = String::new();
+    let mut part_style = MarkdownStyle::Plain;
+    let mut word_width = 0;
+    let mut has_word = false;
+
+    let flush_part =
+        |parts: &mut Vec<(String, MarkdownStyle)>, part: &mut String, style: MarkdownStyle| {
+            if !part.is_empty() {
+                parts.push((std::mem::take(part), style));
+            }
+        };
+    let flush_word = |words: &mut Vec<(Vec<(String, MarkdownStyle)>, usize)>,
+                      parts: &mut Vec<(String, MarkdownStyle)>,
+                      width: &mut usize,
+                      has_word: &mut bool| {
+        if *has_word {
+            words.push((std::mem::take(parts), *width));
+            *width = 0;
+            *has_word = false;
+        }
+    };
+
+    for (text, style) in segments {
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                flush_part(&mut parts, &mut part, part_style);
+                flush_word(&mut words, &mut parts, &mut word_width, &mut has_word);
+                continue;
+            }
+            if part_style != style {
+                flush_part(&mut parts, &mut part, part_style);
+                part_style = style;
+            }
+            part.push(ch);
+            word_width += UnicodeWidthChar::width(ch).unwrap_or(0);
+            has_word = true;
+        }
+    }
+    flush_part(&mut parts, &mut part, part_style);
+    flush_word(&mut words, &mut parts, &mut word_width, &mut has_word);
+
+    if words.is_empty() {
+        return vec![String::new()];
+    }
+
+    let max_width = max_width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0;
+    for (parts, word_width) in words {
+        let space_width = usize::from(current_width > 0);
+        if current_width > 0 && current_width + space_width + word_width > max_width {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        } else if current_width > 0 {
+            current.push(' ');
+            current_width += 1;
+        }
+        for (text, style) in parts {
+            append_markdown_segment(&mut current, &text, style);
+        }
+        current_width += word_width;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn markdown_segments(line: &str) -> Vec<(String, MarkdownStyle)> {
+    let trimmed = line.trim();
+    if matches!(trimmed, "---" | "***" | "___") {
+        return vec![("─".repeat(48), MarkdownStyle::Dim)];
+    }
+
+    let (body, heading) = heading_body(line);
+    let (body, heading_style) = if heading {
+        (body, MarkdownStyle::Heading)
+    } else {
+        (body, MarkdownStyle::Plain)
+    };
+    let mut output = Vec::new();
+    let mut current = heading_style;
+    let mut segment = String::new();
+    let mut chars = body.chars().peekable();
+    let bullet_prefix = body.starts_with("* ") || body.starts_with("- ") || body.starts_with("+ ");
+
+    while let Some(ch) = chars.next() {
+        let marker = if ch == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            Some((2, MarkdownStyle::Bold))
+        } else if ch == '`' {
+            Some((1, MarkdownStyle::Code))
+        } else if ch == '*'
+            && !(bullet_prefix
+                && output.is_empty()
+                && segment.is_empty()
+                && chars.peek() == Some(&' '))
+        {
+            Some((1, MarkdownStyle::Italic))
+        } else {
+            None
+        };
+        if let Some((marker_len, style)) = marker {
+            let closes = current == style;
+            if !closes && !has_closing_marker(&chars, ch, marker_len) {
+                segment.push(ch);
+                if marker_len == 2 {
+                    segment.push('*');
+                }
+                continue;
+            }
+            if !segment.is_empty() {
+                output.push((std::mem::take(&mut segment), current));
+            }
+            current = if closes { heading_style } else { style };
+        } else {
+            segment.push(ch);
+        }
+    }
+    if !segment.is_empty() {
+        output.push((segment, current));
+    }
+    output
+}
+
+fn heading_body(line: &str) -> (&str, bool) {
+    let hashes = line.bytes().take_while(|byte| *byte == b'#').count();
+    if (1..=4).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+        (line[hashes + 1..].trim_start(), true)
+    } else {
+        (line, false)
+    }
+}
+
+fn has_closing_marker(
+    chars: &std::iter::Peekable<std::str::Chars<'_>>,
+    marker: char,
+    marker_len: usize,
+) -> bool {
+    let lookahead = chars.clone().collect::<String>();
+    if marker_len == 2 {
+        lookahead.contains("**")
+    } else {
+        lookahead.contains(marker)
+    }
+}
+
+fn append_markdown_segment(output: &mut String, text: &str, style: MarkdownStyle) {
+    if text.is_empty() {
+        return;
+    }
+    if !colors_enabled() || style == MarkdownStyle::Plain {
+        output.push_str(text);
+        return;
+    }
+    match style {
+        MarkdownStyle::Plain => output.push_str(text),
+        MarkdownStyle::Bold => {
+            output.push_str(&format!(
+                "{}{}{}{}",
+                SetAttribute(Attribute::Bold),
+                text,
+                SetAttribute(Attribute::Reset),
+                ResetColor
+            ));
+        }
+        MarkdownStyle::Italic => {
+            output.push_str(&format!(
+                "{}{}{}{}",
+                SetAttribute(Attribute::Italic),
+                SetAttribute(Attribute::Dim),
+                text,
+                SetAttribute(Attribute::Reset)
+            ));
+        }
+        MarkdownStyle::Code => {
+            output.push_str(&format!(
+                "{}{}{}{}",
+                SetForegroundColor(rgb_color(CYAN)),
+                text,
+                ResetColor,
+                SetAttribute(Attribute::Reset)
+            ));
+        }
+        MarkdownStyle::Heading => {
+            let (r, g, b) = palette().accent;
+            output.push_str(&format!(
+                "{}{}{}{}{}",
+                SetForegroundColor(Color::Rgb { r, g, b }),
+                SetAttribute(Attribute::Bold),
+                text,
+                SetAttribute(Attribute::Reset),
+                ResetColor
+            ));
+        }
+        MarkdownStyle::Dim => output.push_str(&dim(text)),
+    }
+}
+
+/// Produce the user-facing activity label for one model tool call.
+pub fn tool_status(name: &str, args: &serde_json::Value) -> String {
+    let argument = |key: &str| {
+        args.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+    };
+    match name {
+        "read_file" => format!("Reading {}...", argument("path")),
+        "write_file" | "edit_file" => format!("⚡ Updating {}", argument("path")),
+        "delete_file" => format!("Deleting {}...", argument("path")),
+        "list_dir" => format!(
+            "Searching {}...",
+            if argument("path").is_empty() {
+                "."
+            } else {
+                argument("path")
+            }
+        ),
+        "file_search" => format!(
+            "Searching {}...",
+            if !argument("pattern").is_empty() {
+                argument("pattern")
+            } else {
+                argument("path")
+            }
+        ),
+        "grep_search" => format!(
+            "Searching {}...",
+            if !argument("query").is_empty() {
+                argument("query")
+            } else {
+                argument("path")
+            }
+        ),
+        "run_command" => format!("Running `{}`...", argument("command")),
+        "view_git_diff" => "Checking git diff...".to_string(),
+        other => format!("Running {other}..."),
     }
 }
 
@@ -544,23 +1258,62 @@ fn card_detail(tool: &str, args: &serde_json::Value) -> String {
 pub fn tool_card_header(tool: &str, args: &serde_json::Value) -> String {
     let label = format!("[{}]", tool.to_uppercase());
     let detail = card_detail(tool, args);
-    let plain = if detail.is_empty() { label.clone() } else { format!("{label} {detail}") };
-    let used = plain.chars().count() + 4; // "╭─ " + " "
-    let dashes = CARD_WIDTH.saturating_sub(used).max(2);
-    format!("{} {} {}", accent_bold("╭─"), accent_bold(&plain), accent(&"─".repeat(dashes)))
+    let title = if detail.is_empty() {
+        label.clone()
+    } else {
+        format!("{label} {detail}")
+    };
+    let width = terminal_width();
+    let max_title = width.saturating_sub(4);
+    let title = truncate_cells(&title, max_title);
+    let title_width = UnicodeWidthStr::width(title.as_str());
+    let content = format!(" {} ", surface_bold(&title, CYAN));
+    format!(
+        "{}\n{}",
+        top_border(width),
+        surface_line(&content, title_width + 2, width)
+    )
 }
 
 /// Render the closing rule of a tool card along with its outcome.
 pub fn tool_card_footer(ok: bool, detail: &str) -> String {
-    if ok {
-        format!("{} {} {}", accent_bold("╰─"), ok_text("✔"), detail)
+    let width = terminal_width();
+    let inner_width = width.saturating_sub(2);
+    let (icon, icon_color) = if ok {
+        ("✓ ", EMERALD)
     } else {
-        format!("{} {} {}", err_text("╰─"), err_text("✖"), err_text(detail))
+        ("✕ ", CORAL)
+    };
+    let detail = truncate_cells(detail, inner_width.saturating_sub(2));
+    let plain_width = UnicodeWidthStr::width(icon) + UnicodeWidthStr::width(detail.as_str());
+    let row = format!(
+        "{}{}",
+        surface_fg(icon, icon_color),
+        surface_fg(&detail, if ok { OFF_WHITE } else { CORAL })
+    );
+    format!(
+        "{}\n{}",
+        surface_line(&row, plain_width, width),
+        bottom_border(width)
+    )
+}
+
+fn surface_fg(text: &str, color: (u8, u8, u8)) -> String {
+    if colors_enabled() {
+        let (r, g, b) = color;
+        format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[39m")
+    } else {
+        text.to_string()
     }
 }
 
-fn ok_text(s: &str) -> String {
-    paint_bold(s, palette().ok)
+fn surface_bold(text: &str, color: (u8, u8, u8)) -> String {
+    if colors_enabled() {
+        let (r, g, b) = color;
+        format!("\x1b[1m\x1b[38;2;{r};{g};{b}m{text}\x1b[22m\x1b[39m")
+    } else {
+        text.to_string()
+    }
 }
 
 /// Emit a tool card header directly to stdout.
@@ -577,23 +1330,8 @@ pub fn emit_tool_footer(ok: bool, detail: &str) {
 // Thinking spinner
 // ---------------------------------------------------------------------------
 
-/// Electric Neon Cyan (`#00E5FF`) — the glowing glyph and wave dots.
-const NEON_CYAN: (u8, u8, u8) = (0, 229, 255);
-
-/// Playful status verbs rotated by the background ticker while a turn is in
-/// flight. A fresh verb lands on the bar roughly once a second.
-pub const THINKING_VERBS: [&str; 10] = [
-    "Brewing",
-    "Cooking",
-    "Vibing",
-    "Crafting code",
-    "Simulating",
-    "Analyzing diffs",
-    "Pondering",
-    "Wiring components",
-    "Thinking",
-    "Polishing syntax",
-];
+/// Electric Cyan (`#38BDF8`) — the glowing glyph and wave dots.
+const NEON_CYAN: (u8, u8, u8) = CYAN;
 
 /// Braille glyph frames — one step per 80 ms tick.
 const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -604,8 +1342,8 @@ const WAVE_FRAMES: [&str; 7] = ["·..", ".·.", "..·", "···", "●··", "·
 ///
 /// The glyph (period 10) and the wave dots (period 7) run at different
 /// cadences, so the loop is their least common multiple — 70 frames ≈ 5.6 s at
-/// the 80 ms tick — after which the sequence repeats exactly. The rotating verb
-/// and the live elapsed counter ride along in the *message* instead (see
+/// the 80 ms tick — after which the sequence repeats exactly. The action status
+/// and live elapsed counter ride along in the *message* instead (see
 /// [`spinner_message`]) so the caller can refresh them from a background task.
 fn thinking_frames() -> &'static [String] {
     static FRAMES: OnceLock<Vec<String>> = OnceLock::new();
@@ -615,23 +1353,26 @@ fn thinking_frames() -> &'static [String] {
             .map(|f| {
                 let glyph = BRAILLE_FRAMES[f % BRAILLE_FRAMES.len()];
                 let dots = WAVE_FRAMES[f % WAVE_FRAMES.len()];
-                format!("{} {}", paint(glyph, NEON_CYAN), paint_bold(dots, NEON_CYAN))
+                format!(
+                    "{} {}",
+                    paint(glyph, NEON_CYAN),
+                    paint_bold(dots, NEON_CYAN)
+                )
             })
             .collect()
     })
 }
 
-/// Build the live status message: a rotating flavor verb plus the elapsed
-/// counter, e.g. `Brewing... · Thought for 4s`.
-pub fn spinner_message(verb: &str, elapsed: Duration) -> String {
+/// Build the live status message with its elapsed time.
+pub fn spinner_message(status: &str, elapsed: Duration) -> String {
     format!(
         "{} {}",
-        paint(&format!("{verb}..."), NEON_CYAN),
-        dim(&format!("· Thought for {}s", elapsed.as_secs()))
+        paint(status, NEON_CYAN),
+        dim(&format!("· {}s", elapsed.as_secs()))
     )
 }
 
-/// An animated "thinking" spinner: `⠋ ··· Brewing... · Thought for 4s`.
+/// An animated status spinner with a live elapsed-time suffix.
 ///
 /// A glowing neon-cyan braille glyph plus a travelling wave of dots advances
 /// every 80 ms via [`ProgressBar::enable_steady_tick`], so the animation keeps
@@ -655,11 +1396,11 @@ pub fn spinner(message: &str) -> ProgressBar {
 // ---------------------------------------------------------------------------
 
 /// The per-turn completion footer:
-/// `  ✻ Brewed for 12.4s · done 03:04 PM · ↑ 1,204 tok ↓ 356 tok ≈ $0.0004`
+/// `  ✻ Completed in 12.4s · done 03:04 PM · ↑ 1,204 tok ↓ 356 tok ≈ $0.0004`
 pub fn print_turn_footer(elapsed: Duration, prompt_tokens: u32, completion_tokens: u32, cost: f64) {
     let done = chrono::Local::now().format("%I:%M %p");
     let line = format!(
-        "  ✻ Brewed for {:.1}s · done {} · ↑ {} tok ↓ {} tok ≈ ${:.4}",
+        "  ✻ Completed in {:.1}s · done {} · ↑ {} tok ↓ {} tok ≈ ${:.4}",
         elapsed.as_secs_f64(),
         done,
         human_count(prompt_tokens as u64),
@@ -695,11 +1436,163 @@ pub fn print_session_summary(
         row(out, "turns", turns.to_string());
         row(out, "input tokens", human_count(prompt_tokens));
         row(out, "output tokens", human_count(completion_tokens));
-        row(out, "total tokens", human_count(prompt_tokens + completion_tokens));
+        row(
+            out,
+            "total tokens",
+            human_count(prompt_tokens + completion_tokens),
+        );
         row(out, "est. cost", format!("${cost:.4}"));
         row(out, "wall time", format!("{:.1}s", elapsed.as_secs_f64()));
         let _ = writeln!(out, "{}", accent_bold("╰─"));
     });
+}
+
+/// One file shown in the per-turn completion card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFileSummary {
+    pub path: String,
+    pub summary: String,
+}
+
+/// Render a compact summary after a tool-assisted turn.
+pub fn print_task_complete(
+    title: &str,
+    files: &[TaskFileSummary],
+    insertions: usize,
+    elapsed: Duration,
+) {
+    let width = terminal_width();
+    let inner_width = width.saturating_sub(2);
+    let count = files.len();
+    let metrics = format!(
+        "{count} files changed · {insertions} insertions(+) · {:.1}s",
+        elapsed.as_secs_f64()
+    );
+    let title_prefix = "✦ Task Complete — ";
+    let max_title_width = inner_width
+        .saturating_sub(UnicodeWidthStr::width(metrics.as_str()) + 3)
+        .saturating_sub(UnicodeWidthStr::width(title_prefix));
+    let title = truncate_cells(title.trim(), max_title_width);
+    let left = format!("{title_prefix}{title}");
+    let left_width = UnicodeWidthStr::width(left.as_str());
+    let metrics_width = UnicodeWidthStr::width(metrics.as_str());
+    let gap = inner_width.saturating_sub(left_width + metrics_width);
+    let header = format!(
+        "{}{}{}",
+        surface_bold(&left, CYAN),
+        " ".repeat(gap),
+        surface_fg(&metrics, MUTED)
+    );
+    let mut rendered = format!("{}\n", top_border(width));
+    rendered.push_str(&surface_line(
+        &header,
+        left_width + gap + metrics_width,
+        width,
+    ));
+    rendered.push('\n');
+    rendered.push_str(&surface_line("", 0, width));
+    rendered.push('\n');
+
+    let columns = if width >= 112 {
+        3
+    } else if width >= 72 {
+        2
+    } else {
+        1
+    };
+    let separator_width = 2;
+    let cell_width = inner_width.saturating_sub(separator_width * (columns - 1)) / columns;
+    for row in files.chunks(columns) {
+        let mut line = String::new();
+        for (index, file) in row.iter().enumerate() {
+            if index > 0 {
+                line.push_str("  ");
+            }
+            let available = cell_width;
+            let summary = format!("({})", file.summary);
+            let summary = truncate_cells(&summary, available.saturating_sub(4));
+            let path = truncate_cells(
+                &file.path,
+                available.saturating_sub(
+                    2 + usize::from(!summary.is_empty()) + UnicodeWidthStr::width(summary.as_str()),
+                ),
+            );
+            let cell_visible = 2
+                + UnicodeWidthStr::width(path.as_str())
+                + usize::from(!summary.is_empty())
+                + UnicodeWidthStr::width(summary.as_str());
+            line.push_str(&surface_fg("• ", CYAN));
+            line.push_str(&surface_fg(&path, OFF_WHITE));
+            if !summary.is_empty() {
+                line.push(' ');
+                line.push_str(&surface_fg(&summary, MUTED));
+            }
+            line.push_str(&" ".repeat(available.saturating_sub(cell_visible)));
+        }
+        let line_width = row.len() * cell_width + row.len().saturating_sub(1) * separator_width;
+        let line_padding = inner_width.saturating_sub(line_width);
+        line.push_str(&" ".repeat(line_padding));
+        rendered.push_str(&surface_line(&line, inner_width, width));
+        rendered.push('\n');
+    }
+    rendered.push_str(&bottom_border(width));
+    println!("{rendered}");
+}
+
+pub fn print_usage_dashboard(
+    model: &str,
+    profile: Option<&str>,
+    turns: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost: f64,
+    context_tokens: u64,
+    context_limit: u64,
+    rate_limits: &crate::api::client::RateLimitSnapshot,
+) {
+    let total = prompt_tokens.saturating_add(completion_tokens);
+    let context_limit = context_limit.max(1);
+    let used = context_tokens.min(context_limit);
+    let percent = used as f64 / context_limit as f64 * 100.0;
+    let filled = (used.saturating_mul(24) / context_limit) as usize;
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(24 - filled));
+    let source = profile
+        .map(|label| format!("{label} [User]"))
+        .unwrap_or_else(|| "Built-in credentials".to_string());
+    let quota =
+        if rate_limits.remaining_requests.is_none() && rate_limits.remaining_tokens.is_none() {
+            "Unlimited / Pay-as-you-go".to_string()
+        } else {
+            format!(
+                "{} requests · {} tokens{}",
+                rate_limits.remaining_requests.as_deref().unwrap_or("—"),
+                rate_limits.remaining_tokens.as_deref().unwrap_or("—"),
+                rate_limits
+                    .reset
+                    .as_deref()
+                    .map(|reset| format!(" · reset {reset}"))
+                    .unwrap_or_default()
+            )
+        };
+
+    println!("{}", accent_bold("Usage & quota"));
+    println!("  Model       {} · {}", accent_bold(model), source);
+    println!(
+        "  Session     {} turns · {} input · {} output · {} total tokens · ${cost:.4}",
+        turns,
+        human_count(prompt_tokens),
+        human_count(completion_tokens),
+        human_count(total)
+    );
+    println!(
+        "  Context     [{}] {} / {} tokens ({:.1}% used · {} remaining)",
+        paint(&bar, palette().accent),
+        human_count(used),
+        human_count(context_limit),
+        percent,
+        human_count(context_limit.saturating_sub(used))
+    );
+    println!("  Quota       {quota}");
 }
 
 /// Context-pressure gauge shown before each turn.
@@ -713,6 +1606,10 @@ pub fn print_context_gauge(weight_bytes: usize, messages: usize) {
             human_count(approx_tokens as u64)
         ))
     );
+}
+
+pub fn print_execution_mode(mode: &str) {
+    println!("{}", dim(&format!("  mode: {mode} · Shift+Tab to cycle")));
 }
 
 #[cfg(test)]
@@ -730,6 +1627,91 @@ mod tests {
         assert_eq!(palette().name, "Neon Amber");
         assert!(set_theme("does-not-exist").is_none());
         assert!(set_theme(DEFAULT_THEME).is_some());
+    }
+
+    #[test]
+    fn banner_gradient_reaches_all_cyberpunk_color_stops() {
+        assert_eq!(
+            banner_rgb(0, 101),
+            Color::Rgb {
+                r: 56,
+                g: 189,
+                b: 248
+            }
+        );
+        assert_eq!(
+            banner_rgb(35, 101),
+            Color::Rgb {
+                r: 56,
+                g: 189,
+                b: 248
+            }
+        );
+        assert_eq!(
+            banner_rgb(72, 101),
+            Color::Rgb {
+                r: 0,
+                g: 95,
+                b: 135
+            }
+        );
+        assert_eq!(
+            banner_rgb(100, 101),
+            Color::Rgb {
+                r: 0,
+                g: 135,
+                b: 175
+            }
+        );
+    }
+
+    #[test]
+    fn banner_uses_full_art_when_width_is_unknown_or_at_least_58_columns() {
+        assert_eq!(banner_layout(Some(57)), (57, true));
+        assert_eq!(banner_layout(Some(58)), (58, false));
+        assert_eq!(banner_layout(Some(80)), (80, false));
+        assert_eq!(banner_layout(Some(0)), (80, false));
+        assert_eq!(banner_layout(None), (80, false));
+    }
+
+    #[test]
+    fn pixel_banner_uses_the_supplied_six_rows_and_an_offset_shadow() {
+        let banner = pixel_banner();
+        assert_eq!(banner.len(), BANNER_ART.len());
+        assert!(banner
+            .iter()
+            .all(|row| row.len() == BANNER_ART[4].chars().count()));
+        assert!(BANNER_ART[0].starts_with("██████╗"));
+        assert!(BANNER_ART.iter().all(|row| !row.contains("▀▀██")));
+        assert!(banner.iter().flatten().any(|pixel| *pixel == '█'));
+        assert!(banner
+            .iter()
+            .flatten()
+            .any(|pixel| matches!(pixel, '▒' | '░')));
+    }
+
+    #[test]
+    fn wide_banner_fills_terminal_width_with_subtle_glitch_marks() {
+        let mut output = Vec::new();
+        write_pixel_banner(&mut output, 100, false);
+        let output = String::from_utf8(output).unwrap();
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), BANNER_ART.len());
+        assert!(lines.iter().all(|line| line.chars().count() == 100));
+        assert!(lines.iter().any(|line| line.contains('.')));
+        assert!(lines.iter().any(|line| line.contains('_')));
+        assert!(lines.iter().any(|line| line.contains('░')));
+    }
+
+    #[test]
+    fn banner_accents_match_the_requested_layout() {
+        let mut output = Vec::new();
+        write_centered_tagline(&mut output, 100, false);
+        write_banner_anchor(&mut output, 100, false);
+        let output = String::from_utf8(output).unwrap();
+        assert!(output
+            .contains("─── /// ─── Autonomous Terminal Coding Runtime  •  v2.0.0 ─── \\\\\\ ───"));
+        assert!(output.contains("─────── ✦ ───────"));
     }
 
     #[test]
@@ -761,11 +1743,73 @@ mod tests {
     }
 
     #[test]
-    fn spinner_message_pairs_verb_with_elapsed() {
+    fn spinner_message_uses_action_and_elapsed() {
         // Colour is suppressed in tests, so the message is plain text.
         assert_eq!(
-            spinner_message("Brewing", Duration::from_secs(4)),
-            "Brewing... · Thought for 4s"
+            spinner_message("Thinking...", Duration::from_secs(4)),
+            "Thinking... · 4s"
+        );
+    }
+
+    #[test]
+    fn markdown_inline_syntax_is_rendered_without_markers() {
+        let rendered = render_markdown_line("### A **bold** *soft* `code` heading");
+        assert_eq!(rendered, "A bold soft code heading");
+        assert_eq!(
+            render_markdown_line("* item with **bold**"),
+            "* item with bold"
+        );
+        assert_eq!(render_markdown_line("---"), "─".repeat(48));
+    }
+
+    #[test]
+    fn markdown_wrapping_breaks_only_at_word_boundaries() {
+        assert_eq!(
+            wrap_markdown_line(
+                "Virat Kumar is a systems programmer and AI tooling engineer",
+                20
+            ),
+            [
+                "Virat Kumar is a",
+                "systems programmer",
+                "and AI tooling",
+                "engineer"
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_wrapping_preserves_inline_styles_and_terminal_cell_width() {
+        assert_eq!(
+            wrap_markdown_line("one **two three** four", 7),
+            ["one two", "three", "four"]
+        );
+        assert_eq!(wrap_markdown_line("界 x", 3), ["界", "x"]);
+    }
+
+    #[test]
+    fn tool_status_describes_the_specific_action() {
+        let args = serde_json::json!({"path": "src/main.rs"});
+        assert_eq!(tool_status("read_file", &args), "Reading src/main.rs...");
+        assert_eq!(tool_status("edit_file", &args), "⚡ Updating src/main.rs");
+        assert_eq!(tool_status("custom_tool", &args), "Running custom_tool...");
+        let search = serde_json::json!({"path": "src", "pattern": "*.rs"});
+        assert_eq!(tool_status("file_search", &search), "Searching *.rs...");
+    }
+
+    #[test]
+    fn local_preview_status_extracts_loopback_urls() {
+        assert_eq!(
+            local_preview_status("Local: http://localhost:3000/"),
+            Some("✓ Local preview ready at http://localhost:3000/".to_string())
+        );
+        assert_eq!(
+            local_preview_status("Server ready at http://127.0.0.1:8080."),
+            Some("✓ Local preview ready at http://127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
+            local_preview_status("Server ready at https://example.com"),
+            None
         );
     }
 }

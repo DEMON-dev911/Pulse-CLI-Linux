@@ -13,22 +13,26 @@
 pub mod context;
 pub mod personas;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures_util::future::join_all;
 use serde_json::Value;
+use similar::{ChangeTag, TextDiff};
 
 use crate::api::{
     estimate_tokens, parse_tool_arguments, truncate, ApiClient, FunctionCall, Message, StreamEvent,
     ToolCall, ToolDefinition, Usage,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ModelProfile};
 use crate::mcp::{McpManager, McpServerConfig};
+use crate::memory::{MemoryStore, UserProfile};
+use crate::session::{self, SessionSnapshot};
 use crate::skills::SkillLoader;
 use crate::tools::{
     self, clamp_output, Permission, Snapshot, ToolContext, ToolOutcome, MAX_TOOL_OUTPUT,
@@ -42,10 +46,24 @@ use personas::{COMPACTION_INSTRUCTION, COMPACTION_SYSTEM};
 
 /// Hard ceiling on autonomous steps within a single user turn.
 const MAX_ITERATIONS: usize = 40;
-/// Extra attempts after a transport-level failure.
-const MAX_API_RETRIES: usize = 3;
+/// Total request attempts, including the initial request.
+const MAX_API_ATTEMPTS: usize = 3;
 /// Default subprocess timeout handed to [`ToolContext`].
 const DEFAULT_TOOL_TIMEOUT: u64 = 120;
+
+fn retry_backoff(attempt: usize) -> Duration {
+    Duration::from_millis(400 * 2u64.saturating_pow(attempt.saturating_sub(1) as u32))
+}
+
+async fn wait_for_cancel(cancel: Arc<AtomicBool>) {
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+fn is_memory_tool(name: &str) -> bool {
+    matches!(name, "save_user_memory" | "forget_user_memory")
+}
 
 /// Tool call accumulated across streaming deltas.
 #[derive(Debug, Default)]
@@ -107,29 +125,63 @@ pub struct Agent {
     pub schedule: Vec<ScheduledTask>,
     /// Files created, edited or deleted this session (`/artifact`).
     pub touched: Vec<PathBuf>,
+    /// Persistent JSONL session identifier.
+    pub session_id: String,
+    /// Dynamic markdown slash-command templates.
+    custom_commands: BTreeMap<String, String>,
+    /// Local-only user profile, habits and durable facts.
+    pub memory: MemoryStore,
+    memory_context: String,
+    /// Nickname of an active user-defined provider profile.
+    pub active_profile: Option<String>,
+    /// Suppress interactive decoration and stream only the final response.
+    pub print_mode: bool,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    session_opening_recorded: bool,
 }
 
 impl Agent {
     /// Build the runtime: seed and load skills, resolve the persona, and
     /// assemble the initial tool catalogue.
-    pub fn new(cfg: AppConfig, api: ApiClient, cancel: Arc<AtomicBool>) -> Result<Self> {
+    pub fn new(
+        cfg: AppConfig,
+        api: ApiClient,
+        cancel: Arc<AtomicBool>,
+        dry_run: bool,
+    ) -> Result<Self> {
         let mut ctx = ToolContext::new(
             cfg.project_root.clone(),
-            if cfg.vibe { Permission::FullVibe } else { Permission::Balanced },
+            if cfg.vibe {
+                Permission::FullVibe
+            } else {
+                Permission::Strict
+            },
             DEFAULT_TOOL_TIMEOUT,
         );
+        ctx.cancel = Arc::clone(&cancel);
         ctx.max_read_bytes = cfg.max_read_bytes;
+        ctx.dry_run = dry_run;
 
         let mut skills = SkillLoader::new();
-        // Seeding is best-effort: a read-only home directory must not stop boot.
-        let _ = skills.seed_defaults();
+        if !dry_run {
+            // Seeding is best-effort: a read-only home directory must not stop boot.
+            let _ = skills.seed_defaults();
+        }
         let _ = skills.load(&cfg.project_root);
 
         let persona = Persona::General;
+        let memory = MemoryStore::open()?;
+        let memory_context = memory.personalized_context()?;
         let rendered = skills.render_prompt(&cfg.project_root, &[]);
-        let conv = Conversation::new(personas::build_system_prompt(persona, &cfg, &rendered, false));
+        let conv = Conversation::new(personas::build_system_prompt(
+            persona,
+            &cfg,
+            &rendered,
+            false,
+            &memory_context,
+        ));
+        let custom_commands = load_custom_commands(&cfg.project_root)?;
 
         Ok(Self {
             cfg,
@@ -146,8 +198,15 @@ impl Agent {
             session_name: "session".to_string(),
             schedule: Vec::new(),
             touched: Vec::new(),
+            session_id: session::new_session_id(),
+            custom_commands,
+            memory,
+            memory_context,
+            active_profile: None,
+            print_mode: false,
             cancel,
             started: Instant::now(),
+            session_opening_recorded: false,
         })
     }
 
@@ -158,9 +217,48 @@ impl Agent {
         let rendered = self
             .skills
             .render_prompt(&self.cfg.project_root, &self.requested_skills);
-        let prompt =
-            personas::build_system_prompt(self.persona, &self.cfg, &rendered, self.plan_mode);
+        let prompt = personas::build_system_prompt(
+            self.persona,
+            &self.cfg,
+            &rendered,
+            self.plan_mode,
+            &self.memory_context,
+        );
         self.conv.set_system_prompt(prompt);
+    }
+
+    pub fn update_memory_profile(&mut self, profile: &UserProfile) -> Result<()> {
+        self.memory.save_profile(profile)?;
+        self.memory_context = self.memory.personalized_context()?;
+        self.refresh_prompt();
+        Ok(())
+    }
+
+    fn reload_memory_context(&mut self) -> Result<()> {
+        self.memory_context = self.memory.personalized_context()?;
+        self.refresh_prompt();
+        Ok(())
+    }
+
+    pub fn refresh_memory(&mut self) -> Result<()> {
+        self.reload_memory_context()
+    }
+
+    pub fn record_slash_command(&self, command: &str) -> Result<()> {
+        self.memory.record_slash_command(command)
+    }
+
+    pub fn startup_greeting(&self) -> Result<Option<(String, String)>> {
+        let profile = self.memory.load_profile()?;
+        Ok(profile.preferred_name.map(|name| {
+            (
+                name,
+                profile
+                    .communication_style
+                    .friendliness
+                    .unwrap_or_else(|| "balanced-peer".to_string()),
+            )
+        }))
     }
 
     /// Merge MCP-discovered tools into the native catalogue.
@@ -189,14 +287,131 @@ impl Agent {
         )
     }
 
+    pub fn print_usage_dashboard(&self) {
+        ui::print_usage_dashboard(
+            &self.cfg.model,
+            self.active_profile.as_deref(),
+            self.stats.turns,
+            self.stats.prompt_tokens,
+            self.stats.completion_tokens,
+            self.cost(),
+            (self.context_weight() / 4) as u64,
+            context::context_window_for_model(&self.cfg.model) as u64,
+            &self.api.rate_limits(),
+        );
+    }
+
     /// Approximate context weight in bytes (≈ tokens × 4).
     pub fn context_weight(&self) -> usize {
         self.conv.weight_bytes()
     }
 
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn restore_session(&mut self, snapshot: SessionSnapshot) -> Result<()> {
+        self.cfg.project_root = snapshot.cwd.clone();
+        self.ctx.project_root = snapshot.cwd;
+        self.skills.load(&self.cfg.project_root)?;
+        self.custom_commands = load_custom_commands(&self.cfg.project_root)?;
+        self.refresh_prompt();
+        self.conv.restore(snapshot.messages);
+        self.session_id = snapshot.session_id;
+        self.stats.turns = snapshot.turns;
+        self.stats.prompt_tokens = snapshot.prompt_tokens;
+        self.stats.completion_tokens = snapshot.completion_tokens;
+        Ok(())
+    }
+
+    pub fn custom_command(&self, name: &str, arguments: &str) -> Option<String> {
+        self.custom_commands
+            .get(name)
+            .map(|template| template.replace("$ARGUMENTS", arguments))
+    }
+
+    pub fn custom_command_names(&self) -> Vec<String> {
+        self.custom_commands.keys().cloned().collect()
+    }
+
+    pub fn refresh_custom_commands(&mut self) -> Result<usize> {
+        self.custom_commands = load_custom_commands(&self.cfg.project_root)?;
+        Ok(self.custom_commands.len())
+    }
+
+    pub async fn load_mcp_config(&mut self) -> Result<()> {
+        if self.ctx.dry_run {
+            if !self.ctx.quiet {
+                ui::print_hint("dry run · configured MCP servers were not started");
+            }
+            return Ok(());
+        }
+        let mut configs = BTreeMap::new();
+        if let Some(global) = crate::config::config_dir().map(|dir| dir.join("mcp.json")) {
+            read_mcp_configs(&global, &mut configs)?;
+        }
+        read_mcp_configs(&self.cfg.project_root.join(".pulse/mcp.json"), &mut configs)?;
+        for (_, server) in configs {
+            self.add_mcp_server(server).await?;
+        }
+        Ok(())
+    }
+
+    pub fn persist_session(&self) -> Result<()> {
+        if self.ctx.dry_run {
+            return Ok(());
+        }
+        session::append_snapshot(
+            &self.session_id,
+            &self.cfg.project_root,
+            self.conv.messages(),
+            self.stats.turns,
+            self.stats.prompt_tokens,
+            self.stats.completion_tokens,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_print_mode(&mut self, enabled: bool) {
+        self.print_mode = enabled;
+        self.ctx.quiet = enabled;
+    }
+
+    pub fn tool_calls_since(&self, message_index: usize) -> Vec<Value> {
+        self.conv
+            .messages()
+            .iter()
+            .skip(message_index)
+            .filter_map(|message| message.tool_calls.as_ref())
+            .flatten()
+            .map(|call| {
+                serde_json::json!({
+                    "id": call.id,
+                    "name": call.function.name,
+                    "arguments": serde_json::from_str::<Value>(&call.function.arguments)
+                        .unwrap_or_else(|_| Value::String(call.function.arguments.clone()))
+                })
+            })
+            .collect()
+    }
+
+    pub fn assistant_response_since(&self, message_index: usize) -> Option<&str> {
+        self.conv
+            .messages()
+            .iter()
+            .skip(message_index)
+            .rev()
+            .find(|message| message.role == "assistant")
+            .and_then(|message| message.content.as_deref())
+    }
+
     /// Whether the in-flight turn has been cancelled with Ctrl+C.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     // -- conversation management -------------------------------------------
@@ -211,6 +426,20 @@ impl Agent {
         let model = model.into();
         self.cfg.model = model.clone();
         self.api.model = model;
+        self.active_profile = None;
+        self.refresh_prompt();
+    }
+
+    pub fn apply_model_profile(&mut self, profile: &ModelProfile) {
+        self.cfg.api_key = profile.api_key.clone();
+        self.cfg.base_url = profile.base_url.trim_end_matches('/').to_string();
+        self.cfg.model = profile.model.clone();
+        self.api.api_key = profile.api_key.clone();
+        self.api.base_url = profile.base_url.trim_end_matches('/').to_string();
+        self.api.model = profile.model.clone();
+        self.api.set_provider(&profile.provider);
+        self.api.clear_rate_limits();
+        self.active_profile = Some(profile.label.clone());
         self.refresh_prompt();
     }
 
@@ -236,12 +465,50 @@ impl Agent {
     /// Toggle plan-first mode (`/planning`).
     pub fn toggle_plan_mode(&mut self) -> bool {
         self.plan_mode = !self.plan_mode;
+        self.ctx.planning_mode = self.plan_mode;
+        self.ctx.set_mode(Permission::Strict);
         self.refresh_prompt();
         self.plan_mode
     }
 
+    pub fn set_execution_mode(&mut self, mode: &str) -> bool {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "plan" | "planning" => {
+                self.plan_mode = true;
+                self.ctx.planning_mode = true;
+                self.ctx.set_mode(Permission::Strict);
+            }
+            "edit" | "editing" => {
+                self.plan_mode = false;
+                self.ctx.planning_mode = false;
+                self.ctx.set_mode(Permission::Strict);
+            }
+            "yolo" | "auto" => {
+                self.plan_mode = false;
+                self.ctx.planning_mode = false;
+                self.ctx.set_mode(Permission::FullVibe);
+            }
+            _ => return false,
+        }
+        self.cfg.vibe = self.ctx.auto_accept();
+        self.refresh_prompt();
+        true
+    }
+
+    pub fn execution_mode_label(&self) -> &'static str {
+        if self.ctx.planning_mode {
+            "[PLAN]"
+        } else if self.ctx.auto_accept() {
+            "[YOLO / AUTO]"
+        } else {
+            "[EDIT]"
+        }
+    }
+
     /// Toggle auto-pilot. Returns the new state.
     pub fn toggle_vibe(&mut self) -> bool {
+        self.ctx.planning_mode = false;
+        self.plan_mode = false;
         let next = if self.ctx.auto_accept() {
             Permission::Balanced
         } else {
@@ -254,6 +521,8 @@ impl Agent {
 
     /// Set the permission mode explicitly (`/permissions`).
     pub fn set_permission(&mut self, mode: Permission) {
+        self.ctx.planning_mode = false;
+        self.plan_mode = false;
         self.ctx.set_mode(mode);
         self.cfg.vibe = mode == Permission::FullVibe;
     }
@@ -340,31 +609,63 @@ impl Agent {
 
     /// Execute one full user turn, including every autonomous follow-up step.
     pub async fn run_turn(&mut self, input: &str) -> Result<()> {
-        self.cancel.store(false, Ordering::SeqCst);
+        if !self.ctx.cancel_listener_active.load(Ordering::SeqCst) {
+            self.cancel.store(false, Ordering::SeqCst);
+        }
+        let message_start = self.conv.len();
+        let is_session_opening = !self.session_opening_recorded;
+        self.session_opening_recorded = true;
         self.conv.push(Message::user(input));
         self.stats.turns += 1;
-
-        ui::print_context_gauge(self.context_weight(), self.conv.len());
 
         let turn_started = Instant::now();
         let mut turn_usage = Usage::default();
         let mut iterations = 0usize;
+        let mut workflow_steps = Vec::new();
+        let mut snapshot_cursor = self.ctx.snapshots.len();
+        let mut turn_file_baselines: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
 
         loop {
             if self.is_cancelled() {
-                ui::warn("Turn cancelled by user.");
+                if !self.print_mode {
+                    ui::warn("Turn cancelled by user.");
+                }
                 break;
             }
 
             iterations += 1;
             if iterations > MAX_ITERATIONS {
-                ui::warn(&format!(
-                    "Halting after {MAX_ITERATIONS} autonomous steps to avoid a runaway loop."
-                ));
+                if !self.print_mode {
+                    ui::warn(&format!(
+                        "Halting after {MAX_ITERATIONS} autonomous steps to avoid a runaway loop."
+                    ));
+                }
                 break;
             }
 
-            let (assistant, usage) = self.stream_assistant().await?;
+            let (assistant, usage) = match self.stream_assistant().await {
+                Ok(result) => result,
+                Err(error) => {
+                    if self.is_cancelled() {
+                        break;
+                    }
+                    self.persist_session()?;
+                    let summary = self
+                        .assistant_response_since(message_start)
+                        .unwrap_or_default()
+                        .to_string();
+                    self.memory.record_turn(
+                        &self.cfg.project_root,
+                        &ui::detect_stack(&self.cfg.project_root),
+                        input,
+                        self.execution_mode_label(),
+                        &summary,
+                        is_session_opening,
+                    )?;
+                    self.memory.record_workflow(&workflow_steps)?;
+                    return Err(error);
+                }
+            };
             turn_usage.merge(usage);
 
             let calls = assistant.tool_calls.clone().unwrap_or_default();
@@ -376,7 +677,7 @@ impl Agent {
             self.conv.push(assistant);
 
             if calls.is_empty() {
-                if !had_text {
+                if !had_text && !self.print_mode {
                     ui::warn(
                         "The model returned an empty response. Try rephrasing, or check the router.",
                     );
@@ -389,35 +690,79 @@ impl Agent {
             // N. Mutations, shell commands and MCP calls keep their issued
             // order, because side effects must stay deterministic.
             if calls.len() > 1 && calls.iter().all(|c| self.read_only_call(c)) {
-                self.run_reads_concurrently(calls).await;
+                workflow_steps.extend(calls.iter().map(|call| call.function.name.clone()));
+                self.run_reads_concurrently(calls).await?;
             } else {
                 for call in calls {
                     if self.is_cancelled() {
                         break;
                     }
                     let args = parse_tool_arguments(&call.function.arguments);
+                    workflow_steps.push(call.function.name.clone());
                     self.record_artifact(&call.function.name, &args);
                     let outcome = self.execute_tool(&call.function.name, args).await;
-                    ui::emit_tool_footer(outcome.ok, &outcome.summary);
+                    if outcome.ok && !self.ctx.dry_run {
+                        for snapshot in &self.ctx.snapshots[snapshot_cursor..] {
+                            let (path, previous) = match snapshot {
+                                Snapshot::Created(path) => (path, None),
+                                Snapshot::Modified { path, previous } => {
+                                    (path, Some(previous.clone()))
+                                }
+                            };
+                            turn_file_baselines.entry(path.clone()).or_insert(previous);
+                        }
+                    }
+                    snapshot_cursor = self.ctx.snapshots.len();
+                    if !self.print_mode && !is_memory_tool(&call.function.name) {
+                        ui::emit_tool_footer(outcome.ok, &outcome.summary);
+                    }
                     self.conv
                         .push(Message::tool_result(call.id.clone(), outcome.content));
                 }
             }
         }
 
-        println!();
-        ui::print_turn_footer(
-            turn_started.elapsed(),
-            turn_usage.prompt_tokens,
-            turn_usage.completion_tokens,
-            usage_cost(
+        self.persist_session()?;
+        let summary = self
+            .assistant_response_since(message_start)
+            .unwrap_or_default()
+            .to_string();
+        self.memory.record_turn(
+            &self.cfg.project_root,
+            &ui::detect_stack(&self.cfg.project_root),
+            input,
+            self.execution_mode_label(),
+            &summary,
+            is_session_opening,
+        )?;
+        self.memory.record_workflow(&workflow_steps)?;
+        if self.is_cancelled() && !self.print_mode {
+            ui::info("[Interrupted by user (Esc)]");
+        }
+        if !self.print_mode {
+            if !workflow_steps.is_empty() {
+                let (files, insertions) = summarize_turn_files(self.root(), turn_file_baselines)?;
+                ui::print_task_complete(
+                    input.lines().next().unwrap_or(input),
+                    &files,
+                    insertions,
+                    turn_started.elapsed(),
+                );
+            }
+            println!();
+            ui::print_turn_footer(
+                turn_started.elapsed(),
                 turn_usage.prompt_tokens,
                 turn_usage.completion_tokens,
-                self.cfg.price_in,
-                self.cfg.price_out,
-            ),
-        );
-        println!();
+                usage_cost(
+                    turn_usage.prompt_tokens,
+                    turn_usage.completion_tokens,
+                    self.cfg.price_in,
+                    self.cfg.price_out,
+                ),
+            );
+            println!();
+        }
         Ok(())
     }
 
@@ -433,27 +778,40 @@ impl Agent {
     /// The tools are pure blocking `std::fs` work, so parking them on worker
     /// threads keeps the single-threaded runtime free and lets the reads
     /// overlap instead of serialising.
-    async fn run_reads_concurrently(&mut self, calls: Vec<ToolCall>) {
+    async fn run_reads_concurrently(&mut self, calls: Vec<ToolCall>) -> Result<()> {
         let mut jobs = Vec::with_capacity(calls.len());
         for call in &calls {
             let args = parse_tool_arguments(&call.function.arguments);
             let name = call.function.name.clone();
             let mut ctx = self.ctx.read_view();
-            jobs.push(tokio::task::spawn_blocking(move || {
+            let spinner = if self.print_mode {
+                indicatif::ProgressBar::hidden()
+            } else {
+                ui::spinner(&ui::tool_status(&name, &args))
+            };
+            let job = tokio::task::spawn_blocking(move || {
                 tools::dispatch_read(&name, args, &mut ctx)
                     .unwrap_or_else(|| ToolOutcome::failure("failed", "tool is not read-only"))
-            }));
+            });
+            jobs.push((job, spinner));
         }
 
-        let outcomes = join_all(jobs).await;
-        for (call, outcome) in calls.iter().zip(outcomes) {
-            let outcome = outcome.unwrap_or_else(|e| {
+        let outcomes = join_all(jobs.into_iter().map(|(job, spinner)| async move {
+            let outcome = job.await.unwrap_or_else(|e| {
                 ToolOutcome::failure("failed", format!("tool task panicked: {e}"))
             });
-            ui::emit_tool_footer(outcome.ok, &outcome.summary);
+            spinner.finish_and_clear();
+            outcome
+        }))
+        .await;
+        for (call, outcome) in calls.iter().zip(outcomes) {
+            if !self.print_mode {
+                ui::emit_tool_footer(outcome.ok, &outcome.summary);
+            }
             self.conv
                 .push(Message::tool_result(call.id.clone(), outcome.content));
         }
+        Ok(())
     }
 
     /// One-off question answered in isolation (`/ask`) — history is untouched.
@@ -506,61 +864,78 @@ impl Agent {
 
     /// Stream one assistant message, retrying transport failures.
     async fn stream_assistant(&mut self) -> Result<(Message, Usage)> {
-        let mut attempt = 0usize;
-        loop {
-            attempt += 1;
+        for attempt in 1..=MAX_API_ATTEMPTS {
+            if self.is_cancelled() {
+                return Err(anyhow!("request interrupted"));
+            }
             match self.stream_once().await {
                 Ok(v) => return Ok(v),
-                Err(e) => {
-                    if attempt > MAX_API_RETRIES {
-                        return Err(e);
+                Err(_) => {
+                    if self.is_cancelled() {
+                        return Err(anyhow!("request interrupted"));
                     }
-                    ui::warn(&format!(
-                        "request failed ({e}) — retry {attempt}/{MAX_API_RETRIES}"
-                    ));
-                    tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+                    if attempt == MAX_API_ATTEMPTS {
+                        return Err(anyhow!(
+                            "The language model request failed after {MAX_API_ATTEMPTS} attempts. \
+                             Check your network connection or API settings and try again."
+                        ));
+                    }
+
+                    let spinner = if self.print_mode {
+                        indicatif::ProgressBar::hidden()
+                    } else {
+                        ui::spinner("Thinking...")
+                    };
+                    tokio::time::sleep(retry_backoff(attempt)).await;
+                    spinner.finish_and_clear();
                 }
             }
         }
+        unreachable!("the configured API attempt count is non-zero")
     }
 
     /// One streaming round-trip against the router.
     async fn stream_once(&mut self) -> Result<(Message, Usage)> {
         let started = Instant::now();
 
-        // A dedicated background ticker refreshes the spinner's message
-        // (`Brewing... · Thought for 4s`) once a second. Without it the label
-        // freezes during the network await, because no stream events arrive to
-        // drive the render loop.
-        let spinner = ui::spinner("Thinking");
+        // Refresh the elapsed time while the network request is pending.
+        let spinner = if self.print_mode {
+            indicatif::ProgressBar::hidden()
+        } else {
+            ui::spinner("Thinking...")
+        };
         let ticker_stop = Arc::new(AtomicBool::new(false));
-        let ticker = {
+        let ticker = if self.print_mode {
+            None
+        } else {
             let pb = spinner.clone();
             let stop = Arc::clone(&ticker_stop);
-            tokio::spawn(async move {
-                let mut step = 0usize;
+            Some(tokio::spawn(async move {
                 while !stop.load(Ordering::Relaxed) {
-                    let verb = ui::THINKING_VERBS[step % ui::THINKING_VERBS.len()];
-                    pb.set_message(ui::spinner_message(verb, started.elapsed()));
+                    pb.set_message(ui::spinner_message("Thinking...", started.elapsed()));
                     std::io::stdout().flush().unwrap();
-                    step += 1;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-            })
+            }))
         };
 
-        let mut rx = match self
-            .api
-            .stream_chat(
+        let response = tokio::select! {
+            response = self.api.stream_chat(
                 self.conv.windowed_snapshot(context::DEFAULT_HISTORY_TURNS),
                 self.tools.clone(),
-            )
-            .await
-        {
+                Arc::clone(&self.cancel),
+            ) => response,
+            _ = wait_for_cancel(Arc::clone(&self.cancel)) => {
+                Err(anyhow!("request interrupted"))
+            }
+        };
+        let mut rx = match response {
             Ok(rx) => rx,
             Err(e) => {
                 ticker_stop.store(true, Ordering::Relaxed);
-                ticker.abort();
+                if let Some(ticker) = ticker {
+                    ticker.abort();
+                }
                 spinner.finish_and_clear();
                 return Err(e);
             }
@@ -572,18 +947,32 @@ impl Agent {
         let mut usage = Usage::default();
         let mut failure: Option<String> = None;
 
-        while let Some(event) = rx.recv().await {
+        loop {
+            let event = tokio::select! {
+                event = rx.recv() => event,
+                _ = wait_for_cancel(Arc::clone(&self.cancel)) => break,
+            };
+            let Some(event) = event else { break };
             match event {
                 StreamEvent::Content(delta) => {
-                    if !renderer.started() {
+                    if !self.print_mode && !renderer.started() {
                         ticker_stop.store(true, Ordering::Relaxed);
-                        ticker.abort();
+                        if let Some(ticker) = &ticker {
+                            ticker.abort();
+                        }
                         spinner.finish_and_clear();
                     }
-                    renderer.push(&delta);
+                    if !self.print_mode {
+                        renderer.push(&delta);
+                    }
                     content.push_str(&delta);
                 }
-                StreamEvent::ToolCallDelta { index, id, name, arguments } => {
+                StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                } => {
                     if pending.len() <= index {
                         pending.resize_with(index + 1, PendingCall::default);
                     }
@@ -609,7 +998,9 @@ impl Agent {
             }
 
             if self.is_cancelled() {
-                ui::warn("Generation cancelled.");
+                if !self.print_mode {
+                    ui::warn("Generation cancelled.");
+                }
                 break;
             }
         }
@@ -617,9 +1008,13 @@ impl Agent {
         // Tear the background ticker down before the bar is cleared so it
         // cannot repaint a finished spinner.
         ticker_stop.store(true, Ordering::Relaxed);
-        ticker.abort();
+        if let Some(ticker) = ticker {
+            ticker.abort();
+        }
         spinner.finish_and_clear();
-        renderer.finish();
+        if !self.print_mode {
+            renderer.finish();
+        }
 
         if let Some(e) = failure {
             return Err(anyhow!("{e}"));
@@ -649,9 +1044,16 @@ impl Agent {
             .enumerate()
             .filter(|(_, p)| !p.name.is_empty())
             .map(|(i, p)| ToolCall {
-                id: if p.id.is_empty() { format!("call_{i}") } else { p.id },
+                id: if p.id.is_empty() {
+                    format!("call_{i}")
+                } else {
+                    p.id
+                },
                 tool_type: "function".to_string(),
-                function: FunctionCall { name: p.name, arguments: p.arguments },
+                function: FunctionCall {
+                    name: p.name,
+                    arguments: p.arguments,
+                },
             })
             .collect();
 
@@ -660,19 +1062,76 @@ impl Agent {
 
     /// Route one tool call to MCP or to the native suite.
     async fn execute_tool(&mut self, name: &str, args: Value) -> ToolOutcome {
+        if is_memory_tool(name) {
+            let outcome = tools::dispatch(name, args, &mut self.ctx).await;
+            if outcome.ok && !self.ctx.dry_run {
+                if let Err(error) = self.reload_memory_context() {
+                    return ToolOutcome::failure(
+                        "memory prompt refresh failed",
+                        format!("Memory was changed but prompt refresh failed: {error:#}"),
+                    );
+                }
+            }
+            return outcome;
+        }
         if self.mcp.is_mcp_tool(name) {
-            ui::emit_tool_header(name, &args);
-            match self.mcp.call(name, args).await {
+            if self.ctx.dry_run {
+                if self.print_mode {
+                    eprintln!("dry run · MCP `{name}` not called with arguments {args}");
+                }
+                return ToolOutcome::success(
+                    format!("dry run · {name}"),
+                    format!("Dry run: MCP tool `{name}` was not invoked. Arguments: {args}"),
+                );
+            }
+            if self.ctx.gates_shell() {
+                let approved = match tools::confirm(
+                    &format!("Call MCP tool `{name}` with {args}?"),
+                    &mut self.ctx,
+                ) {
+                    Ok(approved) => approved,
+                    Err(error) => {
+                        return ToolOutcome::failure("permission prompt failed", error.to_string())
+                    }
+                };
+                if !approved {
+                    return ToolOutcome::failure("denied", "User declined the MCP tool call.");
+                }
+            }
+            if !self.print_mode {
+                ui::emit_tool_header(name, &args);
+            }
+            let spinner = if self.print_mode {
+                indicatif::ProgressBar::hidden()
+            } else {
+                ui::spinner(&ui::tool_status(name, &args))
+            };
+            let outcome = match self.mcp.call(name, args).await {
                 Ok(text) => ToolOutcome::success(
                     format!("mcp · {name}"),
                     clamp_output(&text, MAX_TOOL_OUTPUT),
                 ),
-                Err(e) => {
-                    ToolOutcome::failure(format!("mcp · {name}"), format!("Error: {e:#}"))
+                Err(e) => ToolOutcome::failure(format!("mcp · {name}"), format!("Error: {e:#}")),
+            };
+            spinner.finish_and_clear();
+            outcome
+        } else {
+            let spinner = if self.print_mode {
+                indicatif::ProgressBar::hidden()
+            } else {
+                ui::spinner(&ui::tool_status(name, &args))
+            };
+            let outcome = tools::dispatch(name, args, &mut self.ctx).await;
+            spinner.finish_and_clear();
+            if matches!(name, "save_user_memory" | "forget_user_memory") && outcome.ok {
+                if let Err(error) = self.reload_memory_context() {
+                    return ToolOutcome::failure(
+                        "memory prompt refresh failed",
+                        format!("Memory was changed but prompt refresh failed: {error:#}"),
+                    );
                 }
             }
-        } else {
-            tools::dispatch(name, args, &mut self.ctx).await
+            outcome
         }
     }
 
@@ -716,6 +1175,7 @@ impl Agent {
         }
 
         let before = self.conv.compact(&brief);
+        self.persist_session()?;
         Ok(format!(
             "Compacted {before} messages into a {}-character brief.",
             brief.chars().count()
@@ -756,6 +1216,44 @@ impl Agent {
     }
 }
 
+fn summarize_turn_files(
+    root: &Path,
+    baselines: BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Result<(Vec<ui::TaskFileSummary>, usize)> {
+    let mut files = Vec::with_capacity(baselines.len());
+    let mut insertions = 0usize;
+    for (path, previous) in baselines {
+        let current = match std::fs::read(&path) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to summarize changed file `{}`", path.display())
+                });
+            }
+        };
+        if current == previous {
+            continue;
+        }
+        let old_text = String::from_utf8_lossy(previous.as_deref().unwrap_or_default());
+        let new_text = String::from_utf8_lossy(current.as_deref().unwrap_or_default());
+        insertions += TextDiff::from_lines(&old_text, &new_text)
+            .iter_all_changes()
+            .filter(|change| change.tag() == ChangeTag::Insert)
+            .count();
+        let summary = match (previous.is_none(), current.is_none()) {
+            (true, false) => "new file",
+            (false, true) => "file removed",
+            _ => "file updated",
+        };
+        files.push(ui::TaskFileSummary {
+            path: ui::rel_path(root, &path),
+            summary: summary.to_string(),
+        });
+    }
+    Ok((files, insertions))
+}
+
 /// Keep a session file name free of path separators.
 ///
 /// Runs of unsafe characters collapse to a single `-` so that inputs such as
@@ -780,6 +1278,87 @@ fn sanitize(name: &str) -> String {
     }
 }
 
+fn load_custom_commands(project_root: &Path) -> Result<BTreeMap<String, String>> {
+    let mut commands = BTreeMap::new();
+    if let Some(global) = crate::config::config_dir() {
+        load_command_dir(&global.join("commands"), &mut commands)?;
+    }
+    load_command_dir(&project_root.join(".pulse/commands"), &mut commands)?;
+    Ok(commands)
+}
+
+fn load_command_dir(dir: &Path, commands: &mut BTreeMap<String, String>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("reading custom commands from {}", dir.display()))?
+    {
+        paths.push(entry?.path());
+    }
+    paths.retain(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"));
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        if name.is_empty()
+            || !name.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            continue;
+        }
+        let template = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading custom command {}", path.display()))?;
+        commands.insert(name, template);
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct McpFileServer {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+fn read_mcp_configs(path: &Path, configs: &mut BTreeMap<String, McpServerConfig>) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading MCP configuration {}", path.display()))?;
+    let value: Value = serde_json::from_str(&text)
+        .with_context(|| format!("parsing MCP configuration {}", path.display()))?;
+    let servers = value
+        .get("servers")
+        .or_else(|| value.get("mcpServers"))
+        .unwrap_or(&value)
+        .as_object()
+        .with_context(|| {
+            format!(
+                "MCP configuration {} must contain a server map",
+                path.display()
+            )
+        })?;
+    for (name, value) in servers {
+        let server: McpFileServer = serde_json::from_value(value.clone())
+            .with_context(|| format!("invalid MCP server `{name}` in {}", path.display()))?;
+        configs.insert(
+            name.clone(),
+            McpServerConfig {
+                name: name.clone(),
+                command: server.command,
+                args: server.args,
+            },
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,5 +1368,39 @@ mod tests {
         assert_eq!(sanitize("my session/../x"), "my-session-x");
         assert_eq!(sanitize(""), "session");
         assert_eq!(sanitize("ok_name"), "ok_name");
+    }
+
+    #[test]
+    fn request_retry_backoff_is_exponential() {
+        assert_eq!(retry_backoff(1), Duration::from_millis(400));
+        assert_eq!(retry_backoff(2), Duration::from_millis(800));
+    }
+
+    #[test]
+    fn turn_file_summary_counts_insertions_and_labels_modified_files() {
+        let root = std::env::temp_dir().join(format!(
+            "pulse-summary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("example.rs");
+        std::fs::write(&path, "fn main() {}\nlet added = true;\n").unwrap();
+        let mut baselines = BTreeMap::new();
+        baselines.insert(path.clone(), Some(b"fn main() {}\n".to_vec()));
+
+        let (files, insertions) = summarize_turn_files(&root, baselines).unwrap();
+        assert_eq!(insertions, 1);
+        assert_eq!(
+            files,
+            [ui::TaskFileSummary {
+                path: "example.rs".to_string(),
+                summary: "file updated".to_string()
+            }]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

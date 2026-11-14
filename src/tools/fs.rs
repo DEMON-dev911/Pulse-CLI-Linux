@@ -26,6 +26,16 @@ const MAX_WALK_ENTRIES: usize = 2000;
 const MAX_GREP_HITS: usize = 300;
 const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 
+fn show_diff(ctx: &ToolContext, path: &str, old: &str, new: &str) -> (usize, usize) {
+    if ctx.quiet {
+        let (rendered, added, removed) = ui::diff::format_diff(path, old, new);
+        eprint!("{rendered}");
+        (added, removed)
+    } else {
+        ui::print_diff(path, old, new)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // read_file
 // ---------------------------------------------------------------------------
@@ -43,8 +53,12 @@ pub fn read_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         );
     }
 
-    let bytes = fs::read(&path)
-        .with_context(|| format!("failed to read `{}`", ui::rel_path(&ctx.project_root, &path)))?;
+    let bytes = fs::read(&path).with_context(|| {
+        format!(
+            "failed to read `{}`",
+            ui::rel_path(&ctx.project_root, &path)
+        )
+    })?;
 
     if is_binary(&bytes) {
         bail!(
@@ -64,7 +78,9 @@ pub fn read_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     let end = (start + limit).min(total_lines);
 
     let rel = ui::rel_path(&ctx.project_root, &path);
-    ui::emit_tool_header("read", &serde_json::json!({ "path": &rel }));
+    if !ctx.quiet {
+        ui::emit_tool_header("read", &serde_json::json!({ "path": &rel }));
+    }
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -76,7 +92,11 @@ pub fn read_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
 
     let width = end.to_string().len().max(4);
     for (i, line) in all[start..end].iter().enumerate() {
-        out.push_str(&format!("{:>width$}→{line}\n", start + i + 1, width = width));
+        out.push_str(&format!(
+            "{:>width$}→{line}\n",
+            start + i + 1,
+            width = width
+        ));
     }
     if end < total_lines {
         out.push_str(&format!(
@@ -101,12 +121,35 @@ pub fn write_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     let path = resolve_path(ctx, &raw_path)?;
 
     if path.is_dir() {
-        bail!("`{}` is a directory", ui::rel_path(&ctx.project_root, &path));
+        bail!(
+            "`{}` is a directory",
+            ui::rel_path(&ctx.project_root, &path)
+        );
     }
 
     let existed = path.exists();
     let rel = ui::rel_path(&ctx.project_root, &path);
-    ui::emit_tool_header("write", &serde_json::json!({ "path": &rel }));
+    if !ctx.quiet {
+        ui::emit_tool_header("write", &serde_json::json!({ "path": &rel }));
+    }
+
+    let previous = if existed {
+        fs::read_to_string(&path)
+            .with_context(|| format!("cannot read existing `{rel}` for a safe diff"))?
+    } else {
+        String::new()
+    };
+    show_diff(ctx, &rel, &previous, &content);
+    if ctx.dry_run {
+        return Ok(ToolOutcome::success(
+            format!("dry run · {rel}"),
+            format!(
+                "Dry run: would {} `{rel}` ({} bytes). No file was changed.",
+                if existed { "overwrite" } else { "create" },
+                content.len()
+            ),
+        ));
+    }
 
     // Strict mode confirms every mutation; "always allow" flips the session to
     // full-vibe so the model never gets blocked mid-task.
@@ -118,8 +161,10 @@ pub fn write_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     }
 
     if existed {
-        let previous = fs::read(&path).unwrap_or_default();
-        ctx.push_snapshot_modified(path.clone(), previous);
+        ctx.push_snapshot_modified(
+            path.clone(),
+            fs::read(&path).with_context(|| format!("cannot snapshot `{rel}` before overwrite"))?,
+        );
     } else {
         ctx.push_snapshot_created(path.clone());
     }
@@ -129,8 +174,12 @@ pub fn write_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
             .with_context(|| format!("failed to create `{}`", parent.display()))?;
     }
 
-    atomic_write(&path, content.as_bytes())
-        .with_context(|| format!("failed to write `{}`", ui::rel_path(&ctx.project_root, &path)))?;
+    atomic_write(&path, content.as_bytes()).with_context(|| {
+        format!(
+            "failed to write `{}`",
+            ui::rel_path(&ctx.project_root, &path)
+        )
+    })?;
 
     let verb = if existed { "Updated" } else { "Created" };
     let summary = format!("{verb} · {} ({})", rel, ui::human_size(content.len()));
@@ -186,10 +235,12 @@ pub fn edit_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
 
     let path = resolve_path(ctx, &raw_path)?;
     let rel = ui::rel_path(&ctx.project_root, &path);
-    ui::emit_tool_header("edit", &serde_json::json!({ "path": &rel }));
+    if !ctx.quiet {
+        ui::emit_tool_header("edit", &serde_json::json!({ "path": &rel }));
+    }
 
-    let original = fs::read_to_string(&path)
-        .with_context(|| format!("cannot read `{rel}` as UTF-8 text"))?;
+    let original =
+        fs::read_to_string(&path).with_context(|| format!("cannot read `{rel}` as UTF-8 text"))?;
 
     let occurrences = original.matches(&target).count();
     if occurrences == 0 {
@@ -219,7 +270,16 @@ pub fn edit_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     }
 
     // Present the diff before persisting.
-    let (added, removed) = ui::print_diff(&rel, &original, &updated);
+    let (added, removed) = show_diff(ctx, &rel, &original, &updated);
+
+    if ctx.dry_run {
+        return Ok(ToolOutcome::success(
+            format!("dry run · {rel}"),
+            format!(
+                "Dry run: would edit `{rel}` (+{added} -{removed} lines). No file was changed."
+            ),
+        ));
+    }
 
     if ctx.gates_edits() && !confirm(&format!("Apply this edit to `{rel}`?"), ctx)? {
         return Ok(ToolOutcome::failure(
@@ -249,13 +309,26 @@ pub fn delete_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     let raw_path = required_str(args, "path")?;
     let path = resolve_path(ctx, &raw_path)?;
     let rel = ui::rel_path(&ctx.project_root, &path);
-    ui::emit_tool_header("delete", &serde_json::json!({ "path": &rel }));
+    if !ctx.quiet {
+        ui::emit_tool_header("delete", &serde_json::json!({ "path": &rel }));
+    }
 
     if !path.exists() {
         bail!("`{rel}` does not exist");
     }
     if path.is_dir() {
         bail!("`{rel}` is a directory — delete_file only removes files");
+    }
+
+    let previous_bytes =
+        fs::read(&path).with_context(|| format!("cannot read `{rel}` for a safe diff"))?;
+    let previous = String::from_utf8_lossy(&previous_bytes);
+    show_diff(ctx, &rel, &previous, "");
+    if ctx.dry_run {
+        return Ok(ToolOutcome::success(
+            format!("dry run · {rel}"),
+            format!("Dry run: would delete `{rel}`. No file was changed."),
+        ));
     }
 
     let approved = confirm(&format!("Delete `{rel}`?"), ctx)?;
@@ -267,9 +340,7 @@ pub fn delete_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     }
 
     // Snapshot so the deletion can be undone.
-    if let Ok(previous) = fs::read(&path) {
-        ctx.push_snapshot_modified(path.clone(), previous);
-    }
+    ctx.push_snapshot_modified(path.clone(), previous_bytes);
 
     fs::remove_file(&path).with_context(|| format!("failed to delete `{rel}`"))?;
 
@@ -287,18 +358,30 @@ pub fn list_dir(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     let raw_path = optional_str(args, "path").unwrap_or_else(|| ".".to_string());
     let depth = optional_usize(args, "depth").unwrap_or(3).clamp(1, 12);
     let root = resolve_path(ctx, &raw_path)?;
-    ui::emit_tool_header("list", &serde_json::json!({ "path": &raw_path }));
+    if !ctx.quiet {
+        ui::emit_tool_header("list", &serde_json::json!({ "path": &raw_path }));
+    }
 
     if !root.exists() {
-        bail!("`{}` does not exist", ui::rel_path(&ctx.project_root, &root));
+        bail!(
+            "`{}` does not exist",
+            ui::rel_path(&ctx.project_root, &root)
+        );
     }
     if !root.is_dir() {
-        bail!("`{}` is not a directory", ui::rel_path(&ctx.project_root, &root));
+        bail!(
+            "`{}` is not a directory",
+            ui::rel_path(&ctx.project_root, &root)
+        );
     }
 
     let mut builder = WalkBuilder::new(&root);
     builder.max_depth(Some(depth));
-    builder.git_ignore(true).git_global(true).git_exclude(true).parents(true);
+    builder
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true);
 
     let mut entries: Vec<(String, bool)> = Vec::new();
     for result in builder.build() {
@@ -338,7 +421,10 @@ pub fn list_dir(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     }
 
     Ok(ToolOutcome::success(
-        format!("{} · {shown} entries", ui::rel_path(&ctx.project_root, &root)),
+        format!(
+            "{} · {shown} entries",
+            ui::rel_path(&ctx.project_root, &root)
+        ),
         clamp_output(&out, MAX_TOOL_OUTPUT),
     ))
 }
@@ -354,10 +440,19 @@ pub fn file_search(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
 
     let glob = glob::Pattern::new(&pattern)
         .with_context(|| format!("invalid glob pattern `{pattern}`"))?;
-    ui::emit_tool_header("search", &serde_json::json!({ "pattern": &pattern, "path": &raw_base }));
+    if !ctx.quiet {
+        ui::emit_tool_header(
+            "search",
+            &serde_json::json!({ "pattern": &pattern, "path": &raw_base }),
+        );
+    }
 
     let mut builder = WalkBuilder::new(&base);
-    builder.git_ignore(true).git_global(true).git_exclude(true).parents(true);
+    builder
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true);
 
     let mut hits: Vec<String> = Vec::new();
     for result in builder.build() {
@@ -369,7 +464,11 @@ pub fn file_search(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
             continue;
         }
         let path = entry.path();
-        let rel = path.strip_prefix(&base).unwrap_or(path).to_string_lossy().to_string();
+        let rel = path
+            .strip_prefix(&base)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if glob.matches(&rel) || glob.matches(name) {
             hits.push(rel);
@@ -383,7 +482,10 @@ pub fn file_search(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     if hits.is_empty() {
         return Ok(ToolOutcome::success(
             format!("no matches · {pattern}"),
-            format!("No files matched `{pattern}` under `{}`.", ui::rel_path(&ctx.project_root, &base)),
+            format!(
+                "No files matched `{pattern}` under `{}`.",
+                ui::rel_path(&ctx.project_root, &base)
+            ),
         ));
     }
 
@@ -413,10 +515,19 @@ pub fn grep_search(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         .case_insensitive(case_insensitive)
         .build()
         .with_context(|| format!("invalid regex `{query}`"))?;
-    ui::emit_tool_header("grep", &serde_json::json!({ "query": &query, "path": &raw_base }));
+    if !ctx.quiet {
+        ui::emit_tool_header(
+            "grep",
+            &serde_json::json!({ "query": &query, "path": &raw_base }),
+        );
+    }
 
     let mut builder = WalkBuilder::new(&base);
-    builder.git_ignore(true).git_global(true).git_exclude(true).parents(true);
+    builder
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true);
 
     let mut hits: Vec<String> = Vec::new();
     let mut scanned = 0usize;
@@ -448,7 +559,11 @@ pub fn grep_search(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         scanned += 1;
 
         let text = String::from_utf8_lossy(&bytes);
-        let rel = path.strip_prefix(&base).unwrap_or(path).to_string_lossy().to_string();
+        let rel = path
+            .strip_prefix(&base)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
         for (lineno, line) in text.lines().enumerate() {
             if regex.is_match(line) {
                 hits.push(format!("{rel}:{}: {}", lineno + 1, line.trim_end()));
@@ -503,4 +618,37 @@ pub fn is_binary(bytes: &[u8]) -> bool {
         }
     }
     control * 10 > sample.len() * 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::Permission;
+    use serde_json::json;
+
+    #[test]
+    fn dry_run_write_previews_without_changing_the_file() {
+        let root = std::env::temp_dir().join(format!(
+            "pulse-dry-run-test-{}-{}",
+            std::process::id(),
+            crate::session::new_session_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.txt");
+        fs::write(&file, "before\n").unwrap();
+
+        let mut ctx = ToolContext::new(root.clone(), Permission::Strict, 10);
+        ctx.dry_run = true;
+        ctx.quiet = true;
+        let outcome = write_file(
+            &json!({"path": "sample.txt", "content": "after\n"}),
+            &mut ctx,
+        )
+        .unwrap();
+
+        assert!(outcome.ok);
+        assert!(outcome.summary.starts_with("dry run"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
+        fs::remove_dir_all(root).unwrap();
+    }
 }

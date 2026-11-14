@@ -63,7 +63,11 @@ pub fn inspect_ui(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
                 ));
             }
         };
-        let resolved = if resolved.is_dir() { resolved.join("index.html") } else { resolved };
+        let resolved = if resolved.is_dir() {
+            resolved.join("index.html")
+        } else {
+            resolved
+        };
         if !resolved.exists() {
             return Ok(ToolOutcome::failure(
                 format!("not found · {target_raw}"),
@@ -75,13 +79,18 @@ pub fn inspect_ui(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
                 ),
             ));
         }
-        (file_url(&resolved), ui::rel_path(&ctx.project_root, &resolved))
+        (
+            file_url(&resolved),
+            ui::rel_path(&ctx.project_root, &resolved),
+        )
     };
 
-    ui::emit_tool_header(
-        "inspect",
-        &serde_json::json!({ "target": &target_label, "size": format!("{width}x{height}") }),
-    );
+    if !ctx.quiet {
+        ui::emit_tool_header(
+            "inspect",
+            &serde_json::json!({ "target": &target_label, "size": format!("{width}x{height}") }),
+        );
+    }
 
     // ---- Locate a browser ---------------------------------------------------
     let browser = match find_browser() {
@@ -139,7 +148,11 @@ pub fn inspect_ui(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         .arg(&url);
     let dom_run = run_with_timeout(dom_cmd, timeout)?;
 
-    let dom = if dom_run.stdout.trim().is_empty() { &shot.stdout } else { &dom_run.stdout };
+    let dom = if dom_run.stdout.trim().is_empty() {
+        &shot.stdout
+    } else {
+        &dom_run.stdout
+    };
 
     // ---- Console errors -----------------------------------------------------
     let mut console = scrape_console_errors(&shot.stderr);
@@ -163,7 +176,9 @@ pub fn inspect_ui(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         + console.len();
 
     let mut content = String::new();
-    content.push_str(&format!("// visual inspection: {target_label} ({width}x{height})\n"));
+    content.push_str(&format!(
+        "// visual inspection: {target_label} ({width}x{height})\n"
+    ));
     if let Some(title) = &report.title {
         content.push_str(&format!("title: {title}\n"));
     }
@@ -191,13 +206,19 @@ pub fn inspect_ui(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
             }
         }
         if report.fixed_position > 0 {
-            content.push_str(&format!("fixed-position elements: {}\n", report.fixed_position));
+            content.push_str(&format!(
+                "fixed-position elements: {}\n",
+                report.fixed_position
+            ));
         }
     }
 
     if !report.missing_alt.is_empty() {
         content.push_str("\n[accessibility]\n");
-        content.push_str(&format!("images missing alt: {}\n", report.missing_alt.len()));
+        content.push_str(&format!(
+            "images missing alt: {}\n",
+            report.missing_alt.len()
+        ));
         for src in report.missing_alt.iter().take(10) {
             content.push_str(&format!("  - <img src=\"{src}\">\n"));
         }
@@ -360,11 +381,19 @@ struct RunOutput {
 /// Spawn `cmd` with piped stdio, draining both streams on helper threads and
 /// killing the child if it outlives `timeout`.
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<RunOutput> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("failed to spawn the browser process")?;
 
-    let stdout = child.stdout.take().context("browser stdout pipe was unavailable")?;
-    let stderr = child.stderr.take().context("browser stderr pipe was unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("browser stdout pipe was unavailable")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("browser stderr pipe was unavailable")?;
     let stdout_handle = std::thread::spawn(move || read_to_string_lossy(stdout));
     let stderr_handle = std::thread::spawn(move || read_to_string_lossy(stderr));
 
@@ -388,7 +417,11 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<RunOutput> {
 
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
-    Ok(RunOutput { stdout, stderr, timed_out })
+    Ok(RunOutput {
+        stdout,
+        stderr,
+        timed_out,
+    })
 }
 
 /// Read an entire stream into a `String`, lossily decoding invalid UTF-8.
@@ -435,7 +468,8 @@ fn analyze_dom(dom: &str, viewport_width: u32) -> DomReport {
         .iter()
         .filter(|t| {
             t.name == "link"
-                && attr_value(t.attrs, "rel").map_or(false, |r| r.eq_ignore_ascii_case("stylesheet"))
+                && attr_value(t.attrs, "rel")
+                    .map_or(false, |r| r.eq_ignore_ascii_case("stylesheet"))
         })
         .count();
     let scripts = tags.iter().filter(|t| t.name == "script").count();
@@ -469,8 +503,7 @@ fn scan_all_tags(dom: &str) -> Vec<Tag<'_>> {
         }
         let name_start = j;
         while j < bytes.len()
-            && (bytes[j].is_ascii_alphanumeric()
-                || matches!(bytes[j], b'-' | b'_' | b':'))
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_' | b':'))
         {
             j += 1;
         }
@@ -481,7 +514,11 @@ fn scan_all_tags(dom: &str) -> Vec<Tag<'_>> {
         let name = dom[name_start..j].to_ascii_lowercase();
         match find_tag_end(dom, j) {
             Some(end) => {
-                out.push(Tag { name, attrs: &dom[j..end], raw: &dom[i..=end] });
+                out.push(Tag {
+                    name,
+                    attrs: &dom[j..end],
+                    raw: &dom[i..=end],
+                });
                 i = end + 1;
             }
             None => break,
@@ -756,7 +793,11 @@ fn parse_hex_color(raw: &str) -> Option<(u8, u8, u8)> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let short = |i: usize| u8::from_str_radix(&digits[i..i + 1], 16).ok().map(|v: u8| v * 17);
+    let short = |i: usize| {
+        u8::from_str_radix(&digits[i..i + 1], 16)
+            .ok()
+            .map(|v: u8| v * 17)
+    };
     let long = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).ok();
     match digits.len() {
         3 | 4 => Some((short(0)?, short(1)?, short(2)?)),
@@ -881,7 +922,10 @@ fn file_url(path: &Path) -> String {
 
 /// Truncate a single-line snippet to `max` characters.
 fn truncate(text: &str, max: usize) -> String {
-    let flattened: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flattened: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     if flattened.chars().count() <= max {
         flattened
     } else {

@@ -13,6 +13,22 @@ use crate::api::{truncate, Message, Usage};
 /// only a display heuristic — never a hard truncation limit.
 pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
 
+/// Best-known context-window size for the active model, used only for display.
+pub fn context_window_for_model(model: &str) -> usize {
+    let model = model.to_ascii_lowercase();
+    if model.contains("gemini-2") {
+        1_000_000
+    } else if model.contains("claude") || model.starts_with("o1") || model.starts_with("o3") {
+        200_000
+    } else if model.contains("gpt-4o") {
+        128_000
+    } else if model.starts_with("gpt-5") {
+        400_000
+    } else {
+        DEFAULT_CONTEXT_WINDOW
+    }
+}
+
 /// How many recent user turns are replayed to the router each request.
 ///
 /// The system prompt (which carries the project manifest and tree) is always
@@ -38,7 +54,12 @@ impl SessionStats {
 }
 
 /// Estimated USD cost of a token pair at the configured per-million rates.
-pub fn usage_cost(prompt_tokens: u32, completion_tokens: u32, price_in: f64, price_out: f64) -> f64 {
+pub fn usage_cost(
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    price_in: f64,
+    price_out: f64,
+) -> f64 {
     (prompt_tokens as f64 / 1_000_000.0) * price_in
         + (completion_tokens as f64 / 1_000_000.0) * price_out
 }
@@ -111,6 +132,16 @@ impl Conversation {
     /// Append a message.
     pub fn push(&mut self, message: Message) {
         self.messages.push(message);
+    }
+
+    /// Restore a persisted transcript while retaining the current system prompt.
+    pub fn restore(&mut self, mut messages: Vec<Message>) {
+        let system = self.messages.first().cloned();
+        messages.retain(|message| message.role != "system");
+        if let Some(system) = system {
+            messages.insert(0, system);
+        }
+        self.messages = messages;
     }
 
     /// Total message count, including the system prompt.
@@ -244,8 +275,9 @@ impl Conversation {
         self.messages.push(Message::user(format!(
             "[conversation summary — earlier messages were compacted]\n{brief}"
         )));
-        self.messages
-            .push(Message::assistant("Understood — I have the compressed context."));
+        self.messages.push(Message::assistant(
+            "Understood — I have the compressed context.",
+        ));
         before
     }
 
@@ -293,5 +325,12 @@ mod tests {
         assert!(conv.pressure() <= 1.0);
         assert!(conv.pressure() > 0.0);
         assert_eq!(conv.headroom_tokens(), 0);
+    }
+
+    #[test]
+    fn context_window_uses_active_model_family() {
+        assert_eq!(context_window_for_model("gpt-4o-mini"), 128_000);
+        assert_eq!(context_window_for_model("claude-sonnet-4-5"), 200_000);
+        assert_eq!(context_window_for_model("gemini-2.5-pro"), 1_000_000);
     }
 }

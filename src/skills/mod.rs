@@ -128,7 +128,12 @@ impl SkillLoader {
 
     /// Add a skill from an already-fetched body, writing a frontmattered file
     /// into `<project_root>/.pulse/skills/<name>.md`.
-    pub fn add_from_body(&mut self, name: &str, body: &str, project_root: &Path) -> Result<PathBuf> {
+    pub fn add_from_body(
+        &mut self,
+        name: &str,
+        body: &str,
+        project_root: &Path,
+    ) -> Result<PathBuf> {
         let safe = sanitize_name(name);
         let dir = project_skills_dir(project_root);
         fs::create_dir_all(&dir)
@@ -186,7 +191,11 @@ impl SkillLoader {
                 out.push_str(&skill.description);
             }
             out.push('\n');
-            let origin = if skill.project_local { "project" } else { "global" };
+            let origin = if skill.project_local {
+                "project"
+            } else {
+                "global"
+            };
             out.push_str(&format!(
                 "_source: {} ({origin})_\n\n",
                 skill.source.display()
@@ -272,8 +281,7 @@ impl SkillLoader {
             .with_context(|| format!("creating skills directory {}", dir.display()))?;
 
         let dest = dir.join(format!("{safe}.md"));
-        fs::write(&dest, &raw)
-            .with_context(|| format!("writing skill file {}", dest.display()))?;
+        fs::write(&dest, &raw).with_context(|| format!("writing skill file {}", dest.display()))?;
 
         let parsed = parse_skill_contents(&raw, &safe);
         self.insert(Skill {
@@ -360,9 +368,9 @@ fn markdown_files(dir: &Path) -> Result<Vec<PathBuf>> {
 fn dir_has_markdown(dir: &Path) -> bool {
     fs::read_dir(dir)
         .map(|entries| {
-            entries.flatten().any(|e| {
-                e.path().extension().and_then(OsStr::to_str) == Some("md")
-            })
+            entries
+                .flatten()
+                .any(|e| e.path().extension().and_then(OsStr::to_str) == Some("md"))
         })
         .unwrap_or(false)
 }
