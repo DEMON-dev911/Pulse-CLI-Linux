@@ -107,14 +107,15 @@ struct Cli {
 async fn main() -> Result<()> {
     updater::cleanup_previous_binary();
     let early_args = std::env::args().skip(1).collect::<Vec<_>>();
-    if early_args.len() == 1 {
+    if !early_args.is_empty() {
         match early_args[0].as_str() {
             "version" | "-v" | "--version" => {
                 print_version_card().await?;
                 return Ok(());
             }
             "update" | "-upd" | "--update" => {
-                updater::update().await?;
+                let force = early_args.iter().any(|arg| arg == "--force" || arg == "-f");
+                updater::update(force).await?;
                 return Ok(());
             }
             _ => {}

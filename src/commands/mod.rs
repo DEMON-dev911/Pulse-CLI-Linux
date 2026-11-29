@@ -113,7 +113,10 @@ pub async fn handle(input: &str, agent: &mut Agent) -> Result<bool> {
         "doctor" => cmd_doctor(agent).await,
         "usage" | "cost" => agent.print_usage_dashboard(),
         "export" => cmd_export(&args, agent).await?,
-        "update" => crate::updater::update().await?,
+        "update" => {
+            let force = args.iter().any(|arg| *arg == "--force" || *arg == "-f");
+            crate::updater::update(force).await?;
+        }
         "init" => cmd_init(agent),
         "vibe" | "auto" => {
             if agent.toggle_vibe() {

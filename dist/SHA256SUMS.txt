@@ -1,0 +1,3 @@
+fc5ab8bc4be2ac4f6bdd5e3f383a2a738f15c46881a114188336e09435db4b18  pulse-macos-arm64.tar.gz
+724f1ed1dcdea01bcce55bce7556c3130f59a5b8bff64b35fee52ee6992de472  pulse-linux-x86_64.tar.gz
+814c7be4034068ebe6b24d1663d6f152f1b67bc4387ddc5f8202594648a5a2c4  pulse-windows-x86_64.zip

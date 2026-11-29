@@ -1,6 +1,6 @@
 [package]
 name = "pulse"
-version = "5.0.0"
+version = "5.0.1"
 edition = "2021"
 description = "Pulse — an ultra-fast, autonomous terminal coding agent and vibe-coding CLI"
 license = "MIT"
@@ -35,6 +35,7 @@ dotenvy = "0.15"
 crossterm = "0.28"
 unicode-width = "0.2"
 flate2 = "1.0"
+ring = "0.17"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 libc = "0.2"

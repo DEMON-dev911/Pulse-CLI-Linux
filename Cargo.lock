@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "pulse"
-version = "5.0.0"
+version = "5.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1368,6 +1368,7 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
+ "ring",
  "rustyline",
  "serde",
  "serde_json",
