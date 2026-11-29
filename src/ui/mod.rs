@@ -10,8 +10,6 @@
 
 pub mod diff;
 
-pub use diff::{print_diff, print_git_diff};
-
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,11 +17,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crossterm::style::Color;
-use crossterm::style::{
-    Attribute, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
-};
+use crossterm::style::{Attribute, ResetColor, SetAttribute, SetForegroundColor};
 use indicatif::{ProgressBar, ProgressStyle};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::config::{AppConfig, ProviderStatus};
 
@@ -31,13 +27,6 @@ use crate::config::{AppConfig, ProviderStatus};
 const CARD_WIDTH: usize = 62;
 /// Column at which the banner's second column starts.
 const LABEL_W: usize = 5;
-const SLATE: (u8, u8, u8) = (22, 27, 34);
-const BORDER: (u8, u8, u8) = (34, 75, 89);
-const CYAN: (u8, u8, u8) = (56, 189, 248);
-const EMERALD: (u8, u8, u8) = (74, 222, 128);
-const CORAL: (u8, u8, u8) = (248, 113, 113);
-const OFF_WHITE: (u8, u8, u8) = (230, 237, 243);
-const MUTED: (u8, u8, u8) = (139, 148, 158);
 
 /// Render a multi-line block through one locked, buffered stdout handle so the
 /// entire block reaches the terminal in a single write instead of one syscall
@@ -73,18 +62,34 @@ pub struct Palette {
 /// The default palette name, referenced by [`AppConfig`].
 pub const DEFAULT_THEME: &str = "Electric Cyan";
 
-/// `Electric Cyan`, `Neon Amber`, `Emerald` — cycled by `/theme`.
-pub const THEMES: [Palette; 3] = [
+/// Built-in palettes available to `/theme`.
+pub const THEMES: [Palette; 5] = [
     Palette {
         name: "Electric Cyan",
-        accent: CYAN,
-        dim: MUTED,
-        ok: EMERALD,
+        accent: (0, 229, 255),
+        dim: (77, 208, 225),
+        ok: (0, 230, 118),
         warn: (255, 214, 0),
-        err: CORAL,
+        err: (255, 23, 68),
     },
     Palette {
-        name: "Neon Amber",
+        name: "Matrix Emerald",
+        accent: (0, 255, 112),
+        dim: (105, 220, 145),
+        ok: (0, 230, 118),
+        warn: (255, 214, 0),
+        err: (255, 23, 68),
+    },
+    Palette {
+        name: "Cyber Violet",
+        accent: (190, 120, 255),
+        dim: (190, 160, 220),
+        ok: (0, 230, 118),
+        warn: (255, 214, 0),
+        err: (255, 23, 68),
+    },
+    Palette {
+        name: "Solar Amber",
         accent: (255, 179, 0),
         dim: (255, 213, 128),
         ok: (0, 230, 118),
@@ -92,12 +97,12 @@ pub const THEMES: [Palette; 3] = [
         err: (255, 61, 0),
     },
     Palette {
-        name: "Emerald",
-        accent: (0, 230, 118),
-        dim: (129, 199, 132),
-        ok: (0, 230, 118),
-        warn: (255, 214, 0),
-        err: (255, 23, 68),
+        name: "Monochrome Minimal",
+        accent: (220, 220, 220),
+        dim: (150, 150, 150),
+        ok: (200, 200, 200),
+        warn: (230, 230, 230),
+        err: (180, 180, 180),
     },
 ];
 
@@ -112,6 +117,12 @@ pub fn palette() -> &'static Palette {
 /// Select a palette by (case-insensitive) name. Returns the new name on success.
 pub fn set_theme(name: &str) -> Option<&'static str> {
     let needle = name.trim().to_ascii_lowercase();
+    let alias = match needle.as_str() {
+        "emerald" => Some("Matrix Emerald"),
+        "neon amber" => Some("Solar Amber"),
+        _ => None,
+    };
+    let needle = alias.unwrap_or(&needle).to_ascii_lowercase();
     for (i, theme) in THEMES.iter().enumerate() {
         if theme.name.to_ascii_lowercase() == needle {
             THEME_INDEX.store(i, Ordering::Relaxed);
@@ -133,83 +144,24 @@ pub fn cycle_theme() -> &'static str {
 // ---------------------------------------------------------------------------
 
 const RESET: &str = "\x1b[0m";
+const DIM_GREY: &str = "\x1b[90m";
 
 fn colors_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal())
+    #[cfg(test)]
+    {
+        return false;
+    }
+    #[allow(unreachable_code)]
+    {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
+        })
+    }
 }
 
 fn fg(rgb: (u8, u8, u8)) -> String {
     format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2)
-}
-
-fn rgb_color((r, g, b): (u8, u8, u8)) -> Color {
-    Color::Rgb { r, g, b }
-}
-
-pub(super) fn truncate_cells(text: &str, max_width: usize) -> String {
-    let mut output = String::new();
-    let mut width = 0;
-    for character in text.chars() {
-        let character = match character {
-            '\t' => ' ',
-            '\r' | '\n' => continue,
-            character if character.is_control() => continue,
-            character => character,
-        };
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if width + character_width > max_width {
-            break;
-        }
-        output.push(character);
-        width += character_width;
-    }
-    output
-}
-
-pub(super) fn terminal_width() -> usize {
-    crossterm::terminal::size()
-        .map(|(width, _)| width as usize)
-        .unwrap_or(80)
-        .max(32)
-}
-
-pub(super) fn surface_line(content: &str, visible_width: usize, width: usize) -> String {
-    let inner_width = width.saturating_sub(2);
-    let padding = inner_width.saturating_sub(visible_width.min(inner_width));
-    if colors_enabled() {
-        format!(
-            "{}{}{}{}{}{}{}",
-            paint("│", BORDER),
-            SetBackgroundColor(rgb_color(SLATE)),
-            SetForegroundColor(rgb_color(OFF_WHITE)),
-            content,
-            " ".repeat(padding),
-            ResetColor,
-            paint("│", BORDER)
-        )
-    } else {
-        format!("│{content}{}│", " ".repeat(padding))
-    }
-}
-
-pub(super) fn top_border(width: usize) -> String {
-    format!(
-        "{}{}{}",
-        paint("╭", BORDER),
-        paint(&"─".repeat(width.saturating_sub(2)), BORDER),
-        paint("╮", BORDER)
-    )
-}
-
-pub(super) fn bottom_border(width: usize) -> String {
-    format!(
-        "{}{}{}",
-        paint("╰", BORDER),
-        paint(&"─".repeat(width.saturating_sub(2)), BORDER),
-        paint("╯", BORDER)
-    )
 }
 
 /// Wrap `s` in a truecolor foreground escape (no-op when colour is disabled).
@@ -233,7 +185,7 @@ pub fn dim(s: &str) -> String {
     if !colors_enabled() {
         return s.to_string();
     }
-    paint(s, MUTED)
+    format!("{DIM_GREY}{s}{RESET}")
 }
 
 // ---------------------------------------------------------------------------
@@ -294,29 +246,7 @@ pub fn print_personalized_greeting(name: &str, friendliness: &str) {
 }
 
 pub fn success(msg: &str) {
-    println!("{} {}", ok("✓"), msg);
-}
-
-/// Format a detected loopback preview URL as a concise success row.
-pub fn local_preview_status(line: &str) -> Option<String> {
-    let start = [
-        "http://localhost",
-        "https://localhost",
-        "http://127.0.0.1",
-        "https://127.0.0.1",
-    ]
-    .iter()
-    .filter_map(|prefix| line.find(prefix))
-    .min()?;
-    let url = line[start..]
-        .split_whitespace()
-        .next()?
-        .trim_end_matches(['.', ',', ';', ')', ']']);
-    Some(format!(
-        "{} Local preview ready at {}",
-        ok("✓"),
-        paint(url, CYAN)
-    ))
+    println!("{} {}", ok("✔"), msg);
 }
 
 pub fn warn(msg: &str) {
@@ -446,17 +376,14 @@ const BANNER_ART: [&str; 6] = [
 
 const BANNER_MIN_TERMINAL_WIDTH: usize = 58;
 
-fn banner_layout(width: Option<u16>) -> (usize, bool) {
-    let Some(width) = width.filter(|width| *width > 0) else {
-        return (80, false);
-    };
-    let width = width as usize;
-    (width, width < BANNER_MIN_TERMINAL_WIDTH)
+fn banner_layout(terminal_width: Option<u16>) -> (usize, bool) {
+    let width = terminal_width.map_or(80, usize::from);
+    (width, width > 0 && width < BANNER_MIN_TERMINAL_WIDTH)
 }
 
 fn banner_rgb(column: usize, width: usize) -> Color {
     let stops = [
-        (0.0, (56u8, 189u8, 248u8)),
+        (0.0, (0u8, 229u8, 255u8)),
         (0.35, (56, 189, 248)),
         (0.72, (0, 95, 135)),
         (1.0, (0, 135, 175)),
@@ -625,7 +552,8 @@ fn write_pixel_banner(out: &mut dyn Write, terminal_width: usize, colored: bool)
 fn write_centered_tagline(out: &mut dyn Write, terminal_width: usize, colored: bool) {
     let left = "─── /// ───";
     let right = "─── \\\\\\ ───";
-    let tagline = "Autonomous Terminal Coding Runtime  •  v2.0.0";
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let tagline = format!("Autonomous Terminal Coding Runtime  •  {version}");
     if tagline.chars().count() + 2 > terminal_width {
         return;
     }
@@ -649,7 +577,7 @@ fn write_centered_tagline(out: &mut dyn Write, terminal_width: usize, colored: b
     if colored {
         let _ = write!(out, "\x1b[90mAutonomous ");
         let _ = write!(out, "\x1b[38;2;0;229;255mTerminal Coding");
-        let _ = write!(out, "\x1b[90m Runtime  •  v2.0.0\x1b[0m");
+        let _ = write!(out, "\x1b[90m Runtime  •  {version}\x1b[0m");
     } else {
         let _ = write!(out, "{tagline}");
     }
@@ -706,7 +634,11 @@ pub fn print_banner(cfg: &AppConfig, status: &ProviderStatus, project_context: b
     let label = |name: &str| accent(&format!("{name:<width$}", width = LABEL_W));
 
     // Display only the configured model identifier, never the provider label.
-    let model = status.model.clone();
+    let model = if status.provider == crate::config::LOCAL_GATEWAY_LABEL {
+        status.model.clone()
+    } else {
+        format!("{} ({})", status.provider, status.model)
+    };
     let latency = if status.latency_ms > 0 {
         dim(&format!(" · {}ms", status.latency_ms))
     } else {
@@ -769,6 +701,42 @@ pub fn print_banner(cfg: &AppConfig, status: &ProviderStatus, project_context: b
     });
 }
 
+pub fn print_banner_with_style(
+    cfg: &AppConfig,
+    status: &ProviderStatus,
+    project_context: bool,
+    style: &str,
+) {
+    match style {
+        "none" => {}
+        "full" => print_banner(cfg, status, project_context),
+        _ => {
+            let model = if status.provider == crate::config::LOCAL_GATEWAY_LABEL {
+                status.model.clone()
+            } else {
+                format!("{} ({})", status.provider, status.model)
+            };
+            let latency = if status.latency_ms > 0 {
+                format!(" · {}ms", status.latency_ms)
+            } else {
+                String::new()
+            };
+            render_block(|out| {
+                let (width, _) =
+                    banner_layout(crossterm::terminal::size().ok().map(|(width, _)| width));
+                write_compact_banner(out, width, colors_enabled());
+                let _ = writeln!(
+                    out,
+                    "  active  {} {}{latency}",
+                    accent_bold(&model),
+                    status_badge(&status.detail),
+                );
+                let _ = writeln!(out, "  url     {}", dim(&status.base_url));
+            });
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prompt, input band & guide ribbon
 // ---------------------------------------------------------------------------
@@ -777,59 +745,67 @@ pub fn print_banner(cfg: &AppConfig, status: &ProviderStatus, project_context: b
 pub fn prompt_string(_cfg: &AppConfig) -> String {
     if colors_enabled() {
         format!(
-            "{}{}{}▎{}{}{} > {}{}{}",
-            SetBackgroundColor(rgb_color(SLATE)),
-            SetForegroundColor(rgb_color(CYAN)),
+            "{}{}{}❯{}{}{} \x1b[K",
+            crossterm::style::SetBackgroundColor(Color::Rgb {
+                r: 38,
+                g: 38,
+                b: 38
+            }),
+            SetForegroundColor(Color::Rgb {
+                r: 0,
+                g: 229,
+                b: 255
+            }),
             SetAttribute(Attribute::Bold),
             SetAttribute(Attribute::Reset),
-            SetBackgroundColor(rgb_color(SLATE)),
-            SetForegroundColor(rgb_color(OFF_WHITE)),
-            ResetColor,
-            SetAttribute(Attribute::Reset),
-            SetBackgroundColor(rgb_color(SLATE))
+            crossterm::style::SetBackgroundColor(Color::Rgb {
+                r: 38,
+                g: 38,
+                b: 38
+            }),
+            SetForegroundColor(Color::White)
         )
     } else {
-        "▎ > ".to_string()
+        "❯ ".to_string()
     }
 }
 
-/// Echo a submitted query on a slate surface without wrapping past terminal width.
+/// Echo a submitted query inside a full-width reverse-video band.
 pub fn print_input_band(query: &str) {
     let width = crossterm::terminal::size()
         .map(|(columns, _)| columns as usize)
-        .unwrap_or(80);
-    let prefix = "▎ > ";
-    let available = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
-    let query = query
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .map(|line| truncate_cells(line, available))
-        .collect::<Vec<_>>()
-        .join("\r\n");
-    let query_lines = query.split("\r\n").collect::<Vec<_>>();
-    for (index, line) in query_lines.iter().enumerate() {
-        let current_prefix = if index == 0 { prefix } else { "  " };
-        let row_width = UnicodeWidthStr::width(current_prefix) + UnicodeWidthStr::width(*line);
-        let padding = width.saturating_sub(row_width);
-        if colors_enabled() {
-            print!(
-                "{}{}{}{}{}{}{}{}{}",
-                SetBackgroundColor(rgb_color(SLATE)),
-                SetForegroundColor(rgb_color(CYAN)),
-                SetAttribute(Attribute::Bold),
-                current_prefix,
-                SetAttribute(Attribute::Reset),
-                SetForegroundColor(rgb_color(OFF_WHITE)),
-                line,
-                " ".repeat(padding),
-                ResetColor
-            );
-        } else {
-            print!("{current_prefix}{line}{}", " ".repeat(padding));
-        }
-        print!("\r\n");
+        .unwrap_or_else(|_| query.chars().count() + 3);
+    let visible = query.chars().count() + 3;
+    let padding = width.saturating_sub(visible);
+    if !colors_enabled() {
+        println!("❯ {query}{}", " ".repeat(padding));
+        return;
     }
+    let background = Color::Rgb {
+        r: 38,
+        g: 38,
+        b: 38,
+    };
+    let cyan = Color::Rgb {
+        r: 0,
+        g: 229,
+        b: 255,
+    };
+    print!(
+        "{}{}{}{}{}{}{}{}{}{}{}",
+        SetForegroundColor(Color::White),
+        crossterm::style::SetBackgroundColor(background),
+        " ",
+        SetForegroundColor(cyan),
+        SetAttribute(Attribute::Bold),
+        "❯",
+        SetAttribute(Attribute::Reset),
+        crossterm::style::SetBackgroundColor(background),
+        SetForegroundColor(Color::White),
+        format!(" {query}{}", " ".repeat(padding)),
+        format!("{}{}", SetAttribute(Attribute::Reset), ResetColor)
+    );
+    println!();
 }
 
 /// The guide ribbon rendered under the input band.
@@ -842,7 +818,7 @@ pub fn print_ribbon(vibe: bool, messages: usize, weight_bytes: usize, execution_
     println!(
         "{}",
         dim(&format!(
-            "  >> {auto_mode} · execution [{execution_mode}] · Shift+Tab to cycle · Esc to interrupt"
+            "  >> {auto_mode} · execution {execution_mode} · Shift+Tab to cycle · Esc to interrupt"
         ))
     );
     print_context_gauge(weight_bytes, messages);
@@ -863,6 +839,9 @@ pub struct StreamRenderer {
     started: bool,
     rendered: bool,
     line: String,
+    suppress_code_blocks: bool,
+    in_code_block: bool,
+    pending_code_fence: Vec<String>,
 }
 
 impl Default for StreamRenderer {
@@ -877,12 +856,23 @@ impl StreamRenderer {
             started: false,
             rendered: false,
             line: String::new(),
+            suppress_code_blocks: false,
+            in_code_block: false,
+            pending_code_fence: Vec::new(),
         }
     }
 
     /// Whether any output has been written yet.
     pub fn started(&self) -> bool {
         self.started
+    }
+
+    /// Configure whether raw markdown code blocks should be hidden from terminal output.
+    pub fn suppress_code_blocks(&mut self, suppress: bool) {
+        self.suppress_code_blocks = suppress;
+        if suppress {
+            self.pending_code_fence.clear();
+        }
     }
 
     /// Append a streamed chunk.
@@ -892,7 +882,7 @@ impl StreamRenderer {
         }
         for ch in chunk.chars() {
             if ch == '\n' {
-                self.render_line(true);
+                self.process_line(true);
             } else if ch != '\r' {
                 self.line.push(ch);
             }
@@ -900,13 +890,55 @@ impl StreamRenderer {
         let _ = std::io::stdout().flush();
     }
 
+    fn process_line(&mut self, newline: bool) {
+        let trimmed = self.line.trim();
+        if trimmed.starts_with("```") {
+            if self.in_code_block {
+                self.in_code_block = false;
+                if !self.suppress_code_blocks {
+                    for buffered in std::mem::take(&mut self.pending_code_fence) {
+                        self.output_raw_line(&buffered, true);
+                    }
+                    let line = std::mem::take(&mut self.line);
+                    self.output_raw_line(&line, newline);
+                } else {
+                    self.pending_code_fence.clear();
+                    self.line.clear();
+                }
+                return;
+            } else {
+                self.in_code_block = true;
+                if self.suppress_code_blocks {
+                    self.line.clear();
+                    return;
+                }
+                self.pending_code_fence.push(std::mem::take(&mut self.line));
+                return;
+            }
+        }
+
+        if self.in_code_block {
+            if self.suppress_code_blocks {
+                self.line.clear();
+                return;
+            }
+            self.pending_code_fence.push(std::mem::take(&mut self.line));
+            return;
+        }
+
+        self.render_line(newline);
+    }
+
+    fn output_raw_line(&mut self, line: &str, newline: bool) {
+        self.line = line.to_string();
+        self.render_line(newline);
+    }
+
     fn render_line(&mut self, newline: bool) {
         if !self.rendered {
             print!("\r\x1b[2K");
         }
-        let terminal_width = crossterm::terminal::size()
-            .map(|(width, _)| width as usize)
-            .unwrap_or(80);
+        let terminal_width = terminal_width();
         let wrap_width = terminal_width.saturating_sub(4).max(1);
         let wrapped = wrap_markdown_line(&self.line, wrap_width);
         let prefix = if !self.rendered {
@@ -937,9 +969,21 @@ impl StreamRenderer {
         if !self.started {
             return;
         }
+        if !self.suppress_code_blocks && !self.pending_code_fence.is_empty() {
+            for buffered in std::mem::take(&mut self.pending_code_fence) {
+                self.output_raw_line(&buffered, true);
+            }
+        } else {
+            self.pending_code_fence.clear();
+        }
         if !self.line.is_empty() {
-            self.render_line(false);
-            print!("\r\n");
+            let in_block = self.in_code_block && self.suppress_code_blocks;
+            if !in_block {
+                self.render_line(false);
+                print!("\r\n");
+            } else {
+                self.line.clear();
+            }
         }
         if self.rendered {
             if colors_enabled() {
@@ -1154,7 +1198,11 @@ fn append_markdown_segment(output: &mut String, text: &str, style: MarkdownStyle
         MarkdownStyle::Code => {
             output.push_str(&format!(
                 "{}{}{}{}",
-                SetForegroundColor(rgb_color(CYAN)),
+                SetForegroundColor(Color::Rgb {
+                    r: 29,
+                    g: 161,
+                    b: 242
+                }),
                 text,
                 ResetColor,
                 SetAttribute(Attribute::Reset)
@@ -1216,6 +1264,31 @@ pub fn tool_status(name: &str, args: &serde_json::Value) -> String {
     }
 }
 
+/// If a line from a running command mentions a local server URL (e.g. `http://localhost:...`
+/// or `http://127.0.0.1:...`), return a formatted `✓ Local preview ready at <url>` status.
+pub fn local_preview_status(line: &str) -> Option<String> {
+    for prefix in ["http://localhost", "http://127.0.0.1"] {
+        if let Some(pos) = line.find(prefix) {
+            let candidate = &line[pos..];
+            let end = candidate
+                .find(|c: char| {
+                    c.is_whitespace() || c == '"' || c == '\'' || c == '`' || c == ')' || c == ']'
+                })
+                .unwrap_or(candidate.len());
+            let url = candidate[..end].trim_end_matches('.');
+            if !url.is_empty() {
+                let msg = format!("✓ Local preview ready at {url}");
+                return Some(if colors_enabled() {
+                    paint_bold(&msg, palette().ok)
+                } else {
+                    msg
+                });
+            }
+        }
+    }
+    None
+}
+
 /// Print a complete (non-streamed) assistant message with the same styling.
 pub fn print_assistant_message(text: &str) {
     let mut renderer = StreamRenderer::new();
@@ -1228,6 +1301,7 @@ pub fn print_assistant_message(text: &str) {
 // ---------------------------------------------------------------------------
 
 /// Primary argument used in a tool card headline.
+#[allow(dead_code)]
 fn card_detail(tool: &str, args: &serde_json::Value) -> String {
     let s = |key: &str| {
         args.get(key)
@@ -1255,83 +1329,228 @@ fn card_detail(tool: &str, args: &serde_json::Value) -> String {
 
 /// Render the opening rule of a tool card:
 /// `╭─ [READ_FILE] src/main.rs ───────────────`
+#[allow(dead_code)]
 pub fn tool_card_header(tool: &str, args: &serde_json::Value) -> String {
     let label = format!("[{}]", tool.to_uppercase());
     let detail = card_detail(tool, args);
-    let title = if detail.is_empty() {
+    let plain = if detail.is_empty() {
         label.clone()
     } else {
         format!("{label} {detail}")
     };
-    let width = terminal_width();
-    let max_title = width.saturating_sub(4);
-    let title = truncate_cells(&title, max_title);
-    let title_width = UnicodeWidthStr::width(title.as_str());
-    let content = format!(" {} ", surface_bold(&title, CYAN));
+    let used = plain.chars().count() + 4; // "╭─ " + " "
+    let dashes = CARD_WIDTH.saturating_sub(used).max(2);
     format!(
-        "{}\n{}",
-        top_border(width),
-        surface_line(&content, title_width + 2, width)
+        "{} {} {}",
+        accent_bold("╭─"),
+        accent_bold(&plain),
+        accent(&"─".repeat(dashes))
     )
+}
+
+/// Detect the active terminal width in columns, falling back to 80.
+pub fn terminal_width() -> usize {
+    crossterm::terminal::size()
+        .map(|(width, _)| width as usize)
+        .unwrap_or(80)
+}
+
+/// Compute visible character cell width excluding ANSI color/style escapes.
+pub fn visible_width(s: &str) -> usize {
+    let mut width = 0;
+    let mut in_escape = false;
+    for ch in s.chars() {
+        if ch == '\x1b' {
+            in_escape = true;
+        } else if in_escape {
+            if ch == 'm' {
+                in_escape = false;
+            }
+        } else {
+            width += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        }
+    }
+    width
+}
+
+/// Render a single-line success step with an emerald/green icon: `✓ <message>`.
+pub fn emit_step_success(msg: &str) {
+    if colors_enabled() {
+        println!("  {} {msg}", paint_bold("✓", palette().ok));
+    } else {
+        println!("  ✓ {msg}");
+    }
+}
+
+/// Render a single-line action step with an electric cyan icon: `⚡ <message>`.
+pub fn emit_step_action(msg: &str) {
+    if colors_enabled() {
+        println!("  {} {msg}", paint_bold("⚡", palette().accent));
+    } else {
+        println!("  ⚡ {msg}");
+    }
+}
+
+/// Render a single-line failure step with a coral red icon: `✖ <message>`.
+pub fn emit_step_failure(msg: &str) {
+    if colors_enabled() {
+        println!("  {} {msg}", paint_bold("✖", palette().err));
+    } else {
+        println!("  ✖ {msg}");
+    }
 }
 
 /// Render the closing rule of a tool card along with its outcome.
+#[allow(dead_code)]
 pub fn tool_card_footer(ok: bool, detail: &str) -> String {
-    let width = terminal_width();
-    let inner_width = width.saturating_sub(2);
-    let (icon, icon_color) = if ok {
-        ("✓ ", EMERALD)
+    if ok {
+        format!("{} {} {}", accent_bold("╰─"), ok_text("✔"), detail)
     } else {
-        ("✕ ", CORAL)
-    };
-    let detail = truncate_cells(detail, inner_width.saturating_sub(2));
-    let plain_width = UnicodeWidthStr::width(icon) + UnicodeWidthStr::width(detail.as_str());
-    let row = format!(
-        "{}{}",
-        surface_fg(icon, icon_color),
-        surface_fg(&detail, if ok { OFF_WHITE } else { CORAL })
-    );
-    format!(
-        "{}\n{}",
-        surface_line(&row, plain_width, width),
-        bottom_border(width)
-    )
-}
-
-fn surface_fg(text: &str, color: (u8, u8, u8)) -> String {
-    if colors_enabled() {
-        let (r, g, b) = color;
-        format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[39m")
-    } else {
-        text.to_string()
+        format!("{} {} {}", err_text("╰─"), err_text("✖"), err_text(detail))
     }
 }
 
-fn surface_bold(text: &str, color: (u8, u8, u8)) -> String {
-    if colors_enabled() {
-        let (r, g, b) = color;
-        format!("\x1b[1m\x1b[38;2;{r};{g};{b}m{text}\x1b[22m\x1b[39m")
-    } else {
-        text.to_string()
-    }
+#[allow(dead_code)]
+fn ok_text(s: &str) -> String {
+    paint_bold(s, palette().ok)
 }
 
 /// Emit a tool card header directly to stdout.
-pub fn emit_tool_header(tool: &str, args: &serde_json::Value) {
-    println!("{}", tool_card_header(tool, args));
+pub fn emit_tool_header(_tool: &str, _args: &serde_json::Value) {
+    // Suppressed in favor of clean single-line status steps
 }
 
-/// Emit a tool card footer directly to stdout.
+/// Emit a tool outcome directly to stdout as a clean single-line status step.
 pub fn emit_tool_footer(ok: bool, detail: &str) {
-    println!("{}", tool_card_footer(ok, detail));
+    if !ok {
+        emit_step_failure(detail);
+        return;
+    }
+    let d = detail.trim();
+    if d.starts_with("Creating ")
+        || d.starts_with("Updating ")
+        || d.starts_with("Editing ")
+        || d.starts_with('⚡')
+    {
+        let text = d.trim_start_matches('⚡').trim_start();
+        emit_step_action(text);
+    } else {
+        let text = d.trim_start_matches('✓').trim_start();
+        emit_step_success(text);
+    }
+}
+
+/// Dedicated, high-contrast Electric Cyan bordered prompt card for sensitive action approvals.
+pub fn render_action_card(title: &str, action_lines: &[&str]) -> String {
+    let width = 66.min(terminal_width().saturating_sub(4)).max(46);
+    let inner_width = width.saturating_sub(4);
+    let mut out = String::new();
+
+    let header_title = format!("╭─ {} ", title);
+    let dashes = width.saturating_sub(header_title.chars().count() + 1).max(2);
+    out.push_str(&format!(
+        "\n{}{}{}\n",
+        accent_bold(&header_title),
+        accent(&"─".repeat(dashes)),
+        accent_bold("╮")
+    ));
+
+    for line in action_lines {
+        let wrapped = wrap_markdown_line(line, inner_width);
+        for w in wrapped {
+            let plain_len = visible_width(&w);
+            let pad = inner_width.saturating_sub(plain_len);
+            out.push_str(&format!(
+                "{}  {}{}{}\n",
+                accent_bold("│"),
+                w,
+                " ".repeat(pad),
+                accent_bold("│")
+            ));
+        }
+    }
+
+    out.push_str(&format!(
+        "{}  {}{}\n",
+        accent_bold("│"),
+        " ".repeat(inner_width),
+        accent_bold("│")
+    ));
+
+    let options = format!(
+        "{} Yes   {} No   {} Always allow for this session",
+        accent_bold("[y]"),
+        err_text("[n]"),
+        accent_bold("[a]")
+    );
+    let plain_opt = "[y] Yes   [n] No   [a] Always allow for this session";
+    let pad = inner_width.saturating_sub(plain_opt.chars().count());
+    out.push_str(&format!(
+        "{}  {}{}{}\n",
+        accent_bold("│"),
+        options,
+        " ".repeat(pad),
+        accent_bold("│")
+    ));
+
+    out.push_str(&format!(
+        "{}{}\n\n",
+        accent_bold("╰"),
+        accent(&"─".repeat(width.saturating_sub(1)))
+    ));
+
+    out
+}
+
+/// Highlighted Electric Cyan callout card for AI clarifying questions.
+pub fn render_question_card(question: &str) -> String {
+    let width = 66.min(terminal_width().saturating_sub(4)).max(46);
+    let inner_width = width.saturating_sub(4);
+    let mut out = String::new();
+
+    let header_title = "╭─ QUESTION ";
+    let dashes = width.saturating_sub(header_title.chars().count() + 1).max(2);
+    out.push_str(&format!(
+        "\n{}{}{}\n",
+        accent_bold(header_title),
+        accent(&"─".repeat(dashes)),
+        accent_bold("╮")
+    ));
+
+    for line in question.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let wrapped = wrap_markdown_line(trimmed, inner_width);
+        for w in wrapped {
+            let plain_len = visible_width(&w);
+            let pad = inner_width.saturating_sub(plain_len);
+            out.push_str(&format!(
+                "{}  {}{}{}\n",
+                accent_bold("│"),
+                w,
+                " ".repeat(pad),
+                accent_bold("│")
+            ));
+        }
+    }
+
+    out.push_str(&format!(
+        "{}{}\n\n",
+        accent_bold("╰"),
+        accent(&"─".repeat(width.saturating_sub(1)))
+    ));
+
+    out
 }
 
 // ---------------------------------------------------------------------------
 // Thinking spinner
 // ---------------------------------------------------------------------------
 
-/// Electric Cyan (`#38BDF8`) — the glowing glyph and wave dots.
-const NEON_CYAN: (u8, u8, u8) = CYAN;
+/// Electric Neon Cyan (`#00E5FF`) — the glowing glyph and wave dots.
+const NEON_CYAN: (u8, u8, u8) = (0, 229, 255);
 
 /// Braille glyph frames — one step per 80 ms tick.
 const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1391,16 +1610,31 @@ pub fn spinner(message: &str) -> ProgressBar {
     pb
 }
 
+/// Clear a spinner completely, removing any residual line artifacts from the terminal.
+#[allow(dead_code)]
+pub fn clear_spinner(pb: &ProgressBar) {
+    pb.finish_and_clear();
+    print!("\r\x1b[2K");
+    let _ = std::io::stdout().flush();
+}
+
 // ---------------------------------------------------------------------------
 // Footers / analytics
 // ---------------------------------------------------------------------------
 
 /// The per-turn completion footer:
 /// `  ✻ Completed in 12.4s · done 03:04 PM · ↑ 1,204 tok ↓ 356 tok ≈ $0.0004`
-pub fn print_turn_footer(elapsed: Duration, prompt_tokens: u32, completion_tokens: u32, cost: f64) {
+pub fn print_turn_footer(
+    elapsed: Duration,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    cost: f64,
+    model: &str,
+) {
     let done = chrono::Local::now().format("%I:%M %p");
     let line = format!(
-        "  ✻ Completed in {:.1}s · done {} · ↑ {} tok ↓ {} tok ≈ ${:.4}",
+        "  ✻ {} · completed in {:.1}s · done {} · ↑ {} tok ↓ {} tok ≈ ${:.4}",
+        model,
         elapsed.as_secs_f64(),
         done,
         human_count(prompt_tokens as u64),
@@ -1445,98 +1679,6 @@ pub fn print_session_summary(
         row(out, "wall time", format!("{:.1}s", elapsed.as_secs_f64()));
         let _ = writeln!(out, "{}", accent_bold("╰─"));
     });
-}
-
-/// One file shown in the per-turn completion card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskFileSummary {
-    pub path: String,
-    pub summary: String,
-}
-
-/// Render a compact summary after a tool-assisted turn.
-pub fn print_task_complete(
-    title: &str,
-    files: &[TaskFileSummary],
-    insertions: usize,
-    elapsed: Duration,
-) {
-    let width = terminal_width();
-    let inner_width = width.saturating_sub(2);
-    let count = files.len();
-    let metrics = format!(
-        "{count} files changed · {insertions} insertions(+) · {:.1}s",
-        elapsed.as_secs_f64()
-    );
-    let title_prefix = "✦ Task Complete — ";
-    let max_title_width = inner_width
-        .saturating_sub(UnicodeWidthStr::width(metrics.as_str()) + 3)
-        .saturating_sub(UnicodeWidthStr::width(title_prefix));
-    let title = truncate_cells(title.trim(), max_title_width);
-    let left = format!("{title_prefix}{title}");
-    let left_width = UnicodeWidthStr::width(left.as_str());
-    let metrics_width = UnicodeWidthStr::width(metrics.as_str());
-    let gap = inner_width.saturating_sub(left_width + metrics_width);
-    let header = format!(
-        "{}{}{}",
-        surface_bold(&left, CYAN),
-        " ".repeat(gap),
-        surface_fg(&metrics, MUTED)
-    );
-    let mut rendered = format!("{}\n", top_border(width));
-    rendered.push_str(&surface_line(
-        &header,
-        left_width + gap + metrics_width,
-        width,
-    ));
-    rendered.push('\n');
-    rendered.push_str(&surface_line("", 0, width));
-    rendered.push('\n');
-
-    let columns = if width >= 112 {
-        3
-    } else if width >= 72 {
-        2
-    } else {
-        1
-    };
-    let separator_width = 2;
-    let cell_width = inner_width.saturating_sub(separator_width * (columns - 1)) / columns;
-    for row in files.chunks(columns) {
-        let mut line = String::new();
-        for (index, file) in row.iter().enumerate() {
-            if index > 0 {
-                line.push_str("  ");
-            }
-            let available = cell_width;
-            let summary = format!("({})", file.summary);
-            let summary = truncate_cells(&summary, available.saturating_sub(4));
-            let path = truncate_cells(
-                &file.path,
-                available.saturating_sub(
-                    2 + usize::from(!summary.is_empty()) + UnicodeWidthStr::width(summary.as_str()),
-                ),
-            );
-            let cell_visible = 2
-                + UnicodeWidthStr::width(path.as_str())
-                + usize::from(!summary.is_empty())
-                + UnicodeWidthStr::width(summary.as_str());
-            line.push_str(&surface_fg("• ", CYAN));
-            line.push_str(&surface_fg(&path, OFF_WHITE));
-            if !summary.is_empty() {
-                line.push(' ');
-                line.push_str(&surface_fg(&summary, MUTED));
-            }
-            line.push_str(&" ".repeat(available.saturating_sub(cell_visible)));
-        }
-        let line_width = row.len() * cell_width + row.len().saturating_sub(1) * separator_width;
-        let line_padding = inner_width.saturating_sub(line_width);
-        line.push_str(&" ".repeat(line_padding));
-        rendered.push_str(&surface_line(&line, inner_width, width));
-        rendered.push('\n');
-    }
-    rendered.push_str(&bottom_border(width));
-    println!("{rendered}");
 }
 
 pub fn print_usage_dashboard(
@@ -1624,7 +1766,7 @@ mod tests {
         }
         assert_eq!(palette().name, first);
         assert!(set_theme("neon amber").is_some());
-        assert_eq!(palette().name, "Neon Amber");
+        assert_eq!(palette().name, "Solar Amber");
         assert!(set_theme("does-not-exist").is_none());
         assert!(set_theme(DEFAULT_THEME).is_some());
     }
@@ -1634,9 +1776,9 @@ mod tests {
         assert_eq!(
             banner_rgb(0, 101),
             Color::Rgb {
-                r: 56,
-                g: 189,
-                b: 248
+                r: 0,
+                g: 229,
+                b: 255
             }
         );
         assert_eq!(
@@ -1663,15 +1805,6 @@ mod tests {
                 b: 175
             }
         );
-    }
-
-    #[test]
-    fn banner_uses_full_art_when_width_is_unknown_or_at_least_58_columns() {
-        assert_eq!(banner_layout(Some(57)), (57, true));
-        assert_eq!(banner_layout(Some(58)), (58, false));
-        assert_eq!(banner_layout(Some(80)), (80, false));
-        assert_eq!(banner_layout(Some(0)), (80, false));
-        assert_eq!(banner_layout(None), (80, false));
     }
 
     #[test]
@@ -1704,13 +1837,25 @@ mod tests {
     }
 
     #[test]
+    fn banner_layout_uses_compact_only_for_known_narrow_terminals() {
+        assert_eq!(banner_layout(Some(0)), (0, false));
+        assert_eq!(banner_layout(Some(57)), (57, true));
+        assert_eq!(banner_layout(Some(58)), (58, false));
+        assert_eq!(banner_layout(Some(120)), (120, false));
+        assert_eq!(banner_layout(None), (80, false));
+    }
+
+    #[test]
     fn banner_accents_match_the_requested_layout() {
         let mut output = Vec::new();
         write_centered_tagline(&mut output, 100, false);
         write_banner_anchor(&mut output, 100, false);
         let output = String::from_utf8(output).unwrap();
-        assert!(output
-            .contains("─── /// ─── Autonomous Terminal Coding Runtime  •  v2.0.0 ─── \\\\\\ ───"));
+        let expected = format!(
+            "─── /// ─── Autonomous Terminal Coding Runtime  •  v{} ─── \\\\\\ ───",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(output.contains(&expected));
         assert!(output.contains("─────── ✦ ───────"));
     }
 

@@ -214,7 +214,10 @@ pub fn build_system_prompt(
          - grep_search / file_search locate code; list_dir reveals structure.\n\
          - run_command for builds, tests, linters and git.\n\
          - inspect_ui after any front-end change: screenshot, read the report, fix, repeat.\n\
-         - Independent tool calls may be requested together in one response.\n\n\
+         - Independent tool calls may be requested together in one response.\n\
+         - CRITICAL: When using write_file or edit_file, DO NOT dump raw file contents or markdown \
+         code fences into conversational text. The tool itself performs the file creation or update. \
+         Keep conversational replies concise, clean, and focused.\n\n\
          # Quality bar\n\
          - Output must look like the work of a careful human engineer, never like generated \
          boilerplate: no placeholder comments, no `// TODO: implement`, no stub functions, no \

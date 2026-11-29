@@ -14,11 +14,11 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use super::{
-    clamp_lines, clamp_output, confirm, is_destructive, optional_bool, optional_usize,
-    required_str, ToolContext, ToolOutcome, MAX_TOOL_OUTPUT,
+    clamp_lines, clamp_output, confirm, is_destructive_action, optional_bool, optional_usize,
+    required_str, Permission, ToolContext, ToolOutcome, MAX_TOOL_OUTPUT,
 };
 use crate::ui;
 
@@ -58,6 +58,12 @@ impl CmdResult {
 }
 
 fn build_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c
+    }
     #[cfg(unix)]
     {
         let mut c = Command::new("sh");
@@ -65,14 +71,6 @@ fn build_command(command: &str) -> Command {
         c.process_group(0);
         c
     }
-
-    #[cfg(windows)]
-    {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(command);
-        c
-    }
-
     #[cfg(not(any(unix, windows)))]
     {
         let mut c = Command::new("sh");
@@ -81,7 +79,30 @@ fn build_command(command: &str) -> Command {
     }
 }
 
-async fn terminate_child(child: &mut Child) -> Result<()> {
+async fn terminate_child(child: &mut tokio::process::Child) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let pid = pid.to_string();
+        let status = Command::new("taskkill.exe")
+            .args(["/PID", pid.as_str(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .context("failed to terminate the Windows command process tree")?;
+        if !status.success() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            anyhow::bail!("taskkill.exe exited with {status} while terminating the process tree");
+        }
+        child
+            .wait()
+            .await
+            .context("failed to reap the terminated Windows command")?;
+        return Ok(());
+    }
+
     #[cfg(unix)]
     {
         if let Some(pid) = child.id() {
@@ -101,13 +122,15 @@ async fn terminate_child(child: &mut Child) -> Result<()> {
         }
     }
 
-    #[cfg(not(unix))]
-    child.start_kill().context("terminating command process")?;
+    #[cfg(not(any(windows, unix)))]
+    child
+        .start_kill()
+        .context("failed to signal the command process")?;
 
     child
         .wait()
         .await
-        .context("waiting for terminated command process")?;
+        .context("failed to reap the terminated command")?;
     Ok(())
 }
 
@@ -249,13 +272,12 @@ pub async fn run_command(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutc
         ));
     }
 
-    if ctx.mode == super::Permission::Strict || is_destructive(&command) {
-        let prompt = if is_destructive(&command) {
-            format!(
-                "Pulse wants to run a potentially destructive command:\n    {command}\nProceed?"
-            )
+    let destructive = is_destructive_action(&command, &ctx.project_root);
+    if ctx.mode == Permission::Strict || destructive {
+        let prompt = if destructive {
+            format!("Pulse wants to run a destructive command:\n  {command}")
         } else {
-            format!("Run shell command:\n    {command}?")
+            format!("Run shell command:\n  {command}")
         };
         let approved = confirm(&prompt, ctx)?;
         if !approved {
@@ -313,7 +335,7 @@ pub async fn run_command(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutc
     }
     let payload = clamp_output(&payload, MAX_TOOL_OUTPUT);
 
-    let summary = format!("{command} · {status} · {:.2}s", elapsed.as_secs_f64());
+    let summary = format!("Ran {command} ({status} in {:.1}s)", elapsed.as_secs_f64());
     Ok(if succeeded {
         ToolOutcome::success(summary, payload)
     } else {

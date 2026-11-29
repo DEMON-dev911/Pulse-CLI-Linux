@@ -8,6 +8,7 @@ pub mod fs;
 pub mod shell;
 pub mod visual;
 
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -119,6 +120,8 @@ pub struct ToolContext {
     pub cancel_input_paused: Arc<AtomicBool>,
     /// Suppress tool decorations for print/JSON mode.
     pub quiet: bool,
+    /// Number of diff preview cards already displayed in the current turn.
+    pub diffs_shown_this_turn: usize,
     /// LIFO stack of file mutations for `/undo`.
     pub snapshots: Vec<Snapshot>,
 }
@@ -138,6 +141,7 @@ impl ToolContext {
             cancel_input_pause: Arc::new(AtomicBool::new(false)),
             cancel_input_paused: Arc::new(AtomicBool::new(false)),
             quiet: false,
+            diffs_shown_this_turn: 0,
             snapshots: Vec::new(),
         }
     }
@@ -195,6 +199,7 @@ impl ToolContext {
             cancel_input_pause: Arc::clone(&self.cancel_input_pause),
             cancel_input_paused: Arc::clone(&self.cancel_input_paused),
             quiet: self.quiet,
+            diffs_shown_this_turn: self.diffs_shown_this_turn,
             snapshots: Vec::new(),
         }
     }
@@ -573,48 +578,233 @@ pub fn resolve_path(ctx: &ToolContext, raw: &str) -> Result<PathBuf> {
 // Guardrails
 // ---------------------------------------------------------------------------
 
-/// Heuristic detection of destructive shell commands.
-pub fn is_destructive(command: &str) -> bool {
-    let lowered = command.to_lowercase();
-    const PATTERNS: &[&str] = &[
-        "rm -rf",
-        "rm -fr",
-        "rm -r ",
-        "rm -f ",
-        "sudo ",
+/// Check if a shell command is a standard, safe project or inspection command
+/// that can always be auto-approved in EDIT and AUTO modes.
+pub fn is_safe_routine_command(command: &str) -> bool {
+    let lower = command.trim().to_lowercase();
+
+    // Sudo, format, or pipe-to-shell is never auto-approved
+    if lower.contains("sudo ")
+        || lower.starts_with("sudo")
+        || lower.contains("| sh")
+        || lower.contains("| bash")
+        || lower.contains("| zsh")
+        || lower.contains("|sh")
+        || lower.contains("|bash")
+    {
+        return false;
+    }
+
+    const SAFE_PREFIXES: &[&str] = &[
+        "node -v",
+        "node --version",
+        "npm -v",
+        "npm --version",
+        "bun -v",
+        "bun --version",
+        "pnpm -v",
+        "pnpm --version",
+        "yarn -v",
+        "yarn --version",
+        "cargo --version",
+        "cargo -v",
+        "rustc --version",
+        "git status",
+        "git diff",
+        "git log",
+        "git branch",
+        "git show",
+        "git rev-parse",
+        "ls",
+        "pwd",
+        "which",
+        "echo",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "npm install",
+        "npm i",
+        "npm run build",
+        "npm run test",
+        "npm test",
+        "npm run lint",
+        "npm run check",
+        "npm run dev",
+        "bun install",
+        "bun i",
+        "bun run build",
+        "bun test",
+        "bun run dev",
+        "pnpm install",
+        "pnpm i",
+        "pnpm run build",
+        "pnpm test",
+        "yarn install",
+        "yarn build",
+        "yarn test",
+        "cargo check",
+        "cargo test",
+        "cargo build",
+        "cargo clippy",
+        "cargo fmt",
+        "cargo run",
+    ];
+
+    for prefix in SAFE_PREFIXES {
+        if lower == *prefix || lower.starts_with(&format!("{prefix} ")) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Check if a recursive deletion target is exclusively a standard temporary or build directory.
+pub fn is_deletion_of_temp_folder(lower_cmd: &str) -> bool {
+    const TEMP_FOLDERS: &[&str] = &[
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".turbo",
+        ".cache",
+        "out",
+        "coverage",
+        "tmp",
+        ".temp",
+        ".parcel-cache",
+    ];
+
+    let tokens: Vec<&str> = lower_cmd.split_whitespace().collect();
+    let mut targets = Vec::new();
+    let mut past_rm = false;
+    for token in tokens {
+        if token == "rm" || token == "rmdir" {
+            past_rm = true;
+            continue;
+        }
+        if past_rm && !token.starts_with('-') {
+            targets.push(token);
+        }
+    }
+
+    if targets.is_empty() {
+        return false;
+    }
+
+    targets.iter().all(|target| {
+        let clean = target.trim_matches(['\'', '"', '/', '\\']);
+        TEMP_FOLDERS.iter().any(|tf| {
+            clean == *tf
+                || clean.ends_with(&format!("/{tf}"))
+                || clean.ends_with(&format!("\\{tf}"))
+        })
+    })
+}
+
+/// Robust detection of high-risk and destructive shell commands.
+pub fn is_destructive_action(command: &str, _project_root: &Path) -> bool {
+    if is_safe_routine_command(command) {
+        return false;
+    }
+
+    let lower = command.to_lowercase();
+
+    // 1. Sudo commands
+    if lower.contains("sudo ") || lower.starts_with("sudo") {
+        return true;
+    }
+
+    // 2. Piping remote scripts
+    if (lower.contains("curl ") || lower.contains("wget "))
+        && (lower.contains("| sh")
+            || lower.contains("| bash")
+            || lower.contains("| zsh")
+            || lower.contains("|sh")
+            || lower.contains("|bash"))
+    {
+        return true;
+    }
+
+    // 3. Forced git pushes and hard resets
+    if lower.contains("git push --force")
+        || lower.contains("git push -f")
+        || lower.contains("git reset --hard")
+        || lower.contains("git clean -")
+    {
+        return true;
+    }
+
+    // 4. Recursive deletions outside temp build folders
+    if lower.contains("rm -rf")
+        || lower.contains("rm -fr")
+        || lower.contains("rm -r ")
+        || lower.contains("rmdir ")
+    {
+        if is_deletion_of_temp_folder(&lower) {
+            return false;
+        }
+        return true;
+    }
+
+    // 5. System-wide modifications outside cwd
+    for sys_dir in [
+        "/etc",
+        "/usr",
+        "/var",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/Library",
+        "~/.bashrc",
+        "~/.zshrc",
+        "~/.config",
+    ] {
+        if lower.contains(sys_dir) {
+            return true;
+        }
+    }
+
+    // 6. Dangerous device, format or fork bomb commands
+    const DANGEROUS: &[&str] = &[
         "mkfs",
         "dd if=",
         ":(){",
-        "git reset --hard",
-        "git clean -",
-        "git push --force",
-        "git push -f",
-        "git checkout .",
-        "git branch -d",
-        "git branch -D",
         "drop table",
         "drop database",
         "truncate table",
         "shutdown",
         "reboot",
         "chmod -r 777",
-        "> /dev/sda",
-        "curl | sh",
-        "curl | bash",
-        "wget | sh",
-        "wget | bash",
+        "> /dev/",
     ];
-    PATTERNS.iter().any(|p| lowered.contains(&p.to_lowercase()))
+    if DANGEROUS.iter().any(|d| lower.contains(d)) {
+        return true;
+    }
+
+    false
 }
 
-/// Ask the user to approve a sensitive action.
+/// Backwards-compatible heuristic detection of destructive commands.
+#[allow(dead_code)]
+pub fn is_destructive(command: &str) -> bool {
+    is_destructive_action(command, Path::new("."))
+}
+
+/// Ask the user to approve a sensitive or destructive action with a high-contrast prompt box.
 ///
 /// Returns `true` when the action should proceed. Selecting
-/// *Always allow this session* flips the context into [`Permission::FullVibe`].
+/// *Always allow for this session* flips the context into [`Permission::FullVibe`].
 pub fn confirm(prompt: &str, ctx: &mut ToolContext) -> Result<bool> {
     if ctx.auto_accept() {
         return Ok(true);
     }
+
+    // 1. Clear active line and sound terminal bell
+    print!("\r\x1b[2K\x07");
+    let _ = std::io::stdout().flush();
 
     let _listener_pause = if ctx.cancel_listener_active.load(Ordering::SeqCst) {
         ctx.cancel_input_pause.store(true, Ordering::SeqCst);
@@ -627,15 +817,30 @@ pub fn confirm(prompt: &str, ctx: &mut ToolContext) -> Result<bool> {
     } else {
         None
     };
+
+    let prompt_lines: Vec<&str> = prompt.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let card = if prompt_lines.is_empty() {
+        crate::ui::render_action_card(
+            "ACTION REQUIRED",
+            &["Pulse wants to perform a sensitive action."],
+        )
+    } else {
+        crate::ui::render_action_card("ACTION REQUIRED", &prompt_lines)
+    };
+    print!("{card}");
+    let _ = std::io::stdout().flush();
+
     let response: String = dialoguer::Input::new()
-        .with_prompt(format!("{prompt} [y]es / [n]o / [a]lways for session"))
+        .with_prompt("Confirm [y/n/a]")
         .default("n".to_string())
         .interact_text()
         .map_err(|error| anyhow::anyhow!("permission prompt failed: {error}"))?;
+
     match response.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(true),
         "a" | "always" => {
             ctx.set_mode(Permission::FullVibe);
+            crate::ui::emit_step_success("Mode switched to [AUTO] for the rest of this session.");
             Ok(true)
         }
         _ => Ok(false),

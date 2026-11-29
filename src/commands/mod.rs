@@ -90,13 +90,13 @@ pub async fn handle(input: &str, agent: &mut Agent) -> Result<bool> {
         "grill-me" | "grill" => cmd_grill(&args, agent).await,
 
         // -- settings, system & MCP ------------------------------------------
-        "config" | "settings" => cmd_config(agent),
-        "api" => cmd_api(&args, agent),
+        "config" | "settings" => cmd_config(agent)?,
+        "api" => cmd_api(&args, agent).await,
         "model" => cmd_model(&args, agent).await,
         "mode" => cmd_mode(&args, agent),
         "mcp" => cmd_mcp(&args, agent).await,
         "permissions" | "permission" | "perms" => cmd_permissions(&args, agent),
-        "theme" => cmd_theme(&args, agent),
+        "theme" => cmd_theme(&args, agent)?,
 
         // -- skills & self-improvement ---------------------------------------
         "skills" | "skill" => cmd_skills(&args, agent),
@@ -112,6 +112,8 @@ pub async fn handle(input: &str, agent: &mut Agent) -> Result<bool> {
         "pull" => cmd_git_remote("pull", agent).await,
         "doctor" => cmd_doctor(agent).await,
         "usage" | "cost" => agent.print_usage_dashboard(),
+        "export" => cmd_export(&args, agent).await?,
+        "update" => crate::updater::update().await?,
         "init" => cmd_init(agent),
         "vibe" | "auto" => {
             if agent.toggle_vibe() {
@@ -214,8 +216,14 @@ const SECTIONS: [(&str, &[(&str, &str)]); 6] = [
     (
         "Settings, system & MCP",
         &[
-            ("/config", "prompt for gateway URL, model and read ceiling"),
-            ("/api", "add a provider profile with a masked API key"),
+            (
+                "/config",
+                "persist banner, mode, stream, update and generation settings",
+            ),
+            (
+                "/api",
+                "manage automatic routes, backup endpoints and provider keys",
+            ),
             (
                 "/model [name]",
                 "choose a quality-ranked model or user profile",
@@ -225,10 +233,7 @@ const SECTIONS: [(&str, &[(&str, &str)]); 6] = [
                 "/permissions [mode]",
                 "strict / balanced / full-vibe; no argument cycles",
             ),
-            (
-                "/theme [name]",
-                "cycle Electric Cyan · Neon Amber · Emerald",
-            ),
+            ("/theme [name]", "switch and save one of five RGB palettes"),
         ],
     ),
     (
@@ -275,6 +280,11 @@ const SECTIONS: [(&str, &[(&str, &str)]); 6] = [
                 "/usage, /cost",
                 "model quota, context, tokens and session cost",
             ),
+            (
+                "/export [filename.md]",
+                "export the task, conversation and workspace diff",
+            ),
+            ("/update", "check for and install the latest release"),
             ("/exit, /quit", "leave Pulse and print the summary"),
         ],
     ),
@@ -292,6 +302,10 @@ fn cmd_help(agent: &Agent) {
         }
     }
 
+    println!();
+    println!("{}", ui::accent_bold("CLI"));
+    println!("  pulse version / pulse -v     show version, platform and active route");
+    println!("  pulse update / pulse -upd    install the latest release");
     println!();
     println!("{}", ui::accent_bold("Keybindings"));
     for (key, desc) in [
@@ -832,12 +846,22 @@ async fn cmd_diff(agent: &Agent) {
     let diff = match shell::execute("git diff HEAD", 60, &root, false).await {
         Ok(result) => result,
         Err(e) => {
-            ui::error(&format!("git diff failed: {e:#}"));
+            if let Some((path, last)) = ui::diff::get_last_diff() {
+                println!("{}", ui::accent_bold(&format!("Recent Edit: {path}")));
+                println!("{last}");
+            } else {
+                ui::error(&format!("git diff failed: {e:#}"));
+            }
             return;
         }
     };
     if diff.stdout.trim().is_empty() {
-        ui::info("No changes against HEAD.");
+        if let Some((path, last)) = ui::diff::get_last_diff() {
+            println!("{}", ui::accent_bold(&format!("Recent Edit: {path}")));
+            println!("{last}");
+        } else {
+            ui::info("No changes against HEAD or recent file edits.");
+        }
         return;
     }
     let stat = shell::execute("git diff HEAD --stat", 30, &root, false)
@@ -847,7 +871,7 @@ async fn cmd_diff(agent: &Agent) {
     println!("{}", ui::accent_bold("Working-tree diff"));
     print_colored_diff(stat.trim_end());
     println!();
-    ui::print_git_diff(&diff.stdout);
+    print_colored_diff(&diff.stdout);
 }
 
 fn cmd_open(args: &[&str], agent: &Agent) {
@@ -1027,166 +1051,1052 @@ async fn cmd_grill(args: &[&str], agent: &mut Agent) {
 // Settings, system & MCP
 // ---------------------------------------------------------------------------
 
-fn cmd_config(agent: &mut Agent) {
-    let theme = dialoguer::theme::ColorfulTheme::default();
-
-    let base_url = dialoguer::Input::<String>::with_theme(&theme)
-        .with_prompt("Gateway base URL")
-        .default(agent.cfg.base_url.clone())
-        .interact_text()
-        .unwrap_or_else(|_| agent.cfg.base_url.clone());
-
-    let model = dialoguer::Input::<String>::with_theme(&theme)
-        .with_prompt("Model")
-        .default(agent.cfg.model.clone())
-        .interact_text()
-        .unwrap_or_else(|_| agent.cfg.model.clone());
-
-    let max_read = dialoguer::Input::<String>::with_theme(&theme)
-        .with_prompt("Max bytes per read_file")
-        .default(agent.cfg.max_read_bytes.to_string())
-        .interact_text()
-        .unwrap_or_else(|_| agent.cfg.max_read_bytes.to_string());
-
-    let max_read = max_read
-        .trim()
-        .parse::<usize>()
-        .unwrap_or(agent.cfg.max_read_bytes)
-        .max(1_000);
-
-    let base_url = base_url.trim().to_string();
-    let model = model.trim().to_string();
-    if base_url.is_empty() || model.is_empty() {
-        ui::error("base URL and model may not be empty — nothing changed.");
-        return;
+fn cmd_config(agent: &mut Agent) -> Result<()> {
+    loop {
+        let options = [
+            "Banner style",
+            "Default mode",
+            "Stream speed",
+            "Automatic update checks",
+            "Temperature override",
+            "Max tokens override",
+            "Gateway URL / model / read limit",
+            "Done",
+        ];
+        let action = dialoguer::Select::new()
+            .with_prompt("Persistent behavior settings")
+            .items(&options)
+            .default(7)
+            .interact()?;
+        match action {
+            0 => {
+                let values = ["full", "compact", "none"];
+                agent.cfg.settings.banner_style = values[dialoguer::Select::new()
+                    .with_prompt("Banner style")
+                    .items(&values)
+                    .default(0)
+                    .interact()?]
+                .to_string();
+                persist_settings(agent)?;
+            }
+            1 => {
+                let values = ["edit", "plan", "yolo"];
+                agent.cfg.settings.default_mode = values[dialoguer::Select::new()
+                    .with_prompt("Default mode")
+                    .items(&values)
+                    .default(0)
+                    .interact()?]
+                .to_string();
+                persist_settings(agent)?;
+            }
+            2 => {
+                let values = ["instant", "smooth"];
+                agent.cfg.settings.stream_speed = values[dialoguer::Select::new()
+                    .with_prompt("Stream speed")
+                    .items(&values)
+                    .default(0)
+                    .interact()?]
+                .to_string();
+                persist_settings(agent)?;
+            }
+            3 => {
+                agent.cfg.settings.auto_check_updates = dialoguer::Confirm::new()
+                    .with_prompt("Check for updates in the background at startup?")
+                    .default(agent.cfg.settings.auto_check_updates)
+                    .interact()?;
+                persist_settings(agent)?;
+                if agent.cfg.settings.auto_check_updates {
+                    crate::updater::spawn_background_check();
+                }
+            }
+            4 => {
+                let value = dialoguer::Input::<String>::new()
+                    .with_prompt("Temperature (0.0–2.0; blank clears override)")
+                    .default(
+                        agent
+                            .cfg
+                            .settings
+                            .temperature
+                            .map(|value| value.to_string())
+                            .unwrap_or_default(),
+                    )
+                    .allow_empty(true)
+                    .interact_text()?;
+                agent.cfg.temperature = parse_optional_f32(&value, 0.0, 2.0)?;
+                agent.cfg.settings.temperature = agent.cfg.temperature;
+                agent
+                    .api
+                    .update_generation_settings(agent.cfg.temperature, agent.cfg.max_tokens);
+                persist_settings(agent)?;
+            }
+            5 => {
+                let value = dialoguer::Input::<String>::new()
+                    .with_prompt("Maximum response tokens (blank clears override)")
+                    .default(
+                        agent
+                            .cfg
+                            .settings
+                            .max_tokens
+                            .map(|value| value.to_string())
+                            .unwrap_or_default(),
+                    )
+                    .allow_empty(true)
+                    .interact_text()?;
+                agent.cfg.max_tokens = parse_optional_u32(&value)?;
+                agent.cfg.settings.max_tokens = agent.cfg.max_tokens;
+                agent
+                    .api
+                    .update_generation_settings(agent.cfg.temperature, agent.cfg.max_tokens);
+                persist_settings(agent)?;
+            }
+            6 => configure_gateway(agent)?,
+            _ => break,
+        }
     }
-
-    agent.set_base_url(base_url);
-    agent.set_model(model);
-    agent.set_max_read_bytes(max_read);
-
-    match agent.cfg.save_global() {
-        Ok(path) => ui::success(&format!("configuration saved to {}", path.display())),
-        Err(e) => ui::error(&format!("could not persist the configuration: {e:#}")),
-    }
+    Ok(())
 }
 
-fn cmd_api(args: &[&str], agent: &mut Agent) {
+fn persist_settings(agent: &Agent) -> Result<()> {
+    config::save_settings(&agent.cfg.settings)?;
+    ui::success("Settings saved.");
+    Ok(())
+}
+
+fn parse_optional_f32(value: &str, min: f32, max: f32) -> Result<Option<f32>> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed = value.trim().parse::<f32>()?;
+    anyhow::ensure!(
+        parsed.is_finite() && (min..=max).contains(&parsed),
+        "value must be between {min} and {max}"
+    );
+    Ok(Some(parsed))
+}
+
+fn parse_optional_u32(value: &str) -> Result<Option<u32>> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed = value.trim().parse::<u32>()?;
+    anyhow::ensure!(parsed > 0, "max tokens must be greater than zero");
+    Ok(Some(parsed))
+}
+
+async fn cmd_export(args: &[&str], agent: &Agent) -> Result<()> {
+    anyhow::ensure!(args.len() <= 1, "usage: /export [filename.md]");
+    let filename = args.first().copied().unwrap_or("pulse-session.md");
+    let mut name = PathBuf::from(filename);
+    anyhow::ensure!(
+        !name.is_absolute()
+            && name
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_))),
+        "export accepts a filename in the current workspace, not a path"
+    );
+    if name.extension().is_none() {
+        name.set_extension("md");
+    }
+    anyhow::ensure!(
+        name.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
+        "export filename must use the .md extension"
+    );
+
+    let diff = shell::execute("git diff --no-ext-diff", 30, &agent.cfg.project_root, false)
+        .await
+        .map(|result| result.stdout)
+        .unwrap_or_else(|error| format!("Diff unavailable: {error:#}"));
+    let diff_stat = shell::execute(
+        "git diff --no-ext-diff --stat",
+        30,
+        &agent.cfg.project_root,
+        false,
+    )
+    .await
+    .map(|result| result.stdout)
+    .unwrap_or_default();
+    let latest_task = agent
+        .conv
+        .messages()
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .and_then(|message| message.content.as_deref())
+        .unwrap_or("(No task prompt recorded.)");
+    let mut document = format!(
+        "# Pulse session export\n\n## Task summary\n\n{latest_task}\n\n## Workspace changes\n\n{}\n\n## Conversation\n\n{}\n\n## Code diff\n\n```diff\n{}\n```\n",
+        if diff_stat.trim().is_empty() {
+            "No tracked diff is currently available.".to_string()
+        } else {
+            diff_stat
+        },
+        agent.conv.as_markdown(),
+        diff
+    );
+    if !agent.touched.is_empty() {
+        document.push_str("\n## Files touched this session\n\n");
+        for path in &agent.touched {
+            document.push_str(&format!(
+                "- {}\n",
+                ui::rel_path(&agent.cfg.project_root, path)
+            ));
+        }
+    }
+    let output_path = agent.cfg.project_root.join(name);
+    std::fs::write(&output_path, document)
+        .with_context(|| format!("writing export to {}", output_path.display()))?;
+    ui::success(&format!("Session exported to {}", output_path.display()));
+    Ok(())
+}
+
+fn configure_gateway(agent: &mut Agent) -> Result<()> {
+    let base_url = dialoguer::Input::<String>::new()
+        .with_prompt("Gateway base URL")
+        .default(agent.cfg.primary_base_url.clone())
+        .interact_text()?;
+    let model = dialoguer::Input::<String>::new()
+        .with_prompt("Model")
+        .default(agent.cfg.primary_model.clone())
+        .interact_text()?;
+    let max_read = dialoguer::Input::<String>::new()
+        .with_prompt("Max bytes per read_file")
+        .default(agent.cfg.max_read_bytes.to_string())
+        .interact_text()?
+        .trim()
+        .parse::<usize>()?
+        .max(1_000);
+    anyhow::ensure!(
+        !base_url.trim().is_empty() && !model.trim().is_empty(),
+        "URL and model cannot be empty"
+    );
+    agent.set_base_url(base_url.trim().to_string());
+    agent.set_model(model.trim().to_string());
+    agent.set_max_read_bytes(max_read);
+    let path = agent.cfg.save_global()?;
+    ui::success(&format!(
+        "Gateway configuration saved to {}",
+        path.display()
+    ));
+    Ok(())
+}
+
+async fn cmd_api(args: &[&str], agent: &mut Agent) {
     if !args.is_empty() {
         ui::warn("usage: /api");
         return;
     }
+    if let Some(active) = agent.api.active_route() {
+        ui::info(&format!("active {} · {}", active.label, active.base_url));
+    }
 
-    let providers = [
-        "OpenAI",
-        "Anthropic",
-        "Google Gemini",
-        "Groq",
-        "OpenRouter",
-        "Ollama / Custom OpenAI-Compatible Endpoint",
+    let options = [
+        "1. Auto Failover (Recommended: Pulse API → Gemini → backup providers)",
+        "2. Add / Manage Backup IPs",
+        "3. Configure Gemini Fallback Key",
+        "4. Add Custom Provider / BYOK Model (14 Providers)",
+        "5. Manage Provider API Keys & Live Test",
+        "6. Switch Active Route / Profile",
     ];
     let selected = match dialoguer::Select::new()
-        .with_prompt("Provider")
-        .items(&providers)
+        .with_prompt("API routing")
+        .items(&options)
         .default(0)
         .interact()
     {
         Ok(selected) => selected,
         Err(error) => {
-            ui::error(&format!("provider selection failed: {error}"));
+            ui::error(&format!("API menu selection failed: {error}"));
             return;
         }
     };
 
-    let (provider, default_url, default_model) = match selected {
-        0 => ("OpenAI", config::OPENAI_BASE_URL, config::OPENAI_MODEL),
-        1 => (
-            "Anthropic",
-            "https://api.anthropic.com/v1",
-            "claude-sonnet-4-5",
-        ),
-        2 => (
-            "Google Gemini",
-            config::GEMINI_BASE_URL,
-            config::GEMINI_MODEL,
-        ),
-        3 => ("Groq", config::GROQ_BASE_URL, config::GROQ_MODEL),
-        4 => (
-            "OpenRouter",
-            config::OPENROUTER_BASE_URL,
-            config::OPENROUTER_MODEL,
-        ),
-        _ => (
-            "Custom OpenAI-compatible",
-            "http://localhost:11434/v1",
-            "qwen2.5-coder",
-        ),
-    };
+    match selected {
+        0 => match agent.cfg.provider_candidates() {
+            Ok(routes) => {
+                agent.api.configure_routes(routes);
+                agent.cfg.auto_fallback = true;
+                agent.active_profile = None;
+                ui::success("Auto Failover active: Pulse API → Google Gemini → backup providers.");
+            }
+            Err(error) => ui::error(&format!("could not configure automatic routes: {error:#}")),
+        },
+        1 => manage_backup_endpoints(agent).await,
+        2 => configure_gemini_fallback(agent),
+        3 => add_custom_provider(agent).await,
+        4 => manage_provider_keys(agent).await,
+        _ => switch_active_route(agent),
+    }
+}
 
-    let api_key = match dialoguer::Password::new()
-        .with_prompt("API key (input is hidden; optional for local/custom endpoints)")
-        .allow_empty_password(true)
+async fn manage_backup_endpoints(agent: &mut Agent) {
+    loop {
+        let mut endpoints = match config::fallback_endpoints() {
+            Ok(endpoints) => endpoints,
+            Err(error) => {
+                ui::error(&format!("could not load backup endpoints: {error:#}"));
+                return;
+            }
+        };
+        let mut options = endpoints
+            .iter()
+            .enumerate()
+            .map(|(index, url)| format!("{} · {}", index + 1, url))
+            .collect::<Vec<_>>();
+        options.extend([
+            "Add endpoint".to_string(),
+            "Test endpoint".to_string(),
+            "Move endpoint up".to_string(),
+            "Move endpoint down".to_string(),
+            "Remove endpoint".to_string(),
+            "Done".to_string(),
+        ]);
+        let action = match dialoguer::Select::new()
+            .with_prompt("Backup gateway pool")
+            .items(&options)
+            .default(options.len().saturating_sub(6))
+            .interact()
+        {
+            Ok(action) => action,
+            Err(error) => {
+                ui::error(&format!("endpoint menu failed: {error}"));
+                return;
+            }
+        };
+        let management = action.saturating_sub(endpoints.len());
+        match management {
+            0 => {
+                let url = match dialoguer::Input::<String>::new()
+                    .with_prompt("Gateway URL (for example http://192.168.1.20:11434/v1)")
+                    .interact_text()
+                {
+                    Ok(url) => url.trim().trim_end_matches('/').to_string(),
+                    Err(error) => {
+                        ui::error(&format!("endpoint input failed: {error}"));
+                        continue;
+                    }
+                };
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    ui::warn("endpoint must begin with http:// or https://");
+                    continue;
+                }
+                if endpoints.contains(&url) {
+                    ui::warn("that endpoint is already in the pool");
+                    continue;
+                }
+                endpoints.push(url);
+                save_endpoint_changes(&endpoints);
+            }
+            1 => {
+                if endpoints.is_empty() {
+                    ui::info("No backup endpoints are configured.");
+                    continue;
+                }
+                let index = select_endpoint(&endpoints, "Test backup endpoint");
+                if let Some(index) = index {
+                    let url = format!("{}/models", endpoints[index]);
+                    let started = std::time::Instant::now();
+                    match reqwest::Client::builder()
+                        .connect_timeout(Duration::from_millis(800))
+                        .build()
+                    {
+                        Err(error) => {
+                            ui::error(&format!("could not create endpoint tester: {error}"))
+                        }
+                        Ok(client) => {
+                            let result = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                client.get(url).send(),
+                            )
+                            .await;
+                            match result {
+                                Ok(Ok(response)) => ui::success(&format!(
+                                    "{} · {}ms",
+                                    response.status(),
+                                    started.elapsed().as_millis()
+                                )),
+                                Ok(Err(error)) => {
+                                    ui::warn(&format!("endpoint unavailable: {error}"))
+                                }
+                                Err(_) => ui::warn("endpoint test timed out after 800ms"),
+                            }
+                        }
+                    }
+                }
+            }
+            2 | 3 => {
+                if endpoints.len() < 2 {
+                    ui::info("At least two endpoints are needed to reorder the pool.");
+                    continue;
+                }
+                let Some(index) = select_endpoint(&endpoints, "Choose endpoint") else {
+                    continue;
+                };
+                let target = if management == 2 {
+                    index.checked_sub(1)
+                } else {
+                    (index + 1 < endpoints.len()).then_some(index + 1)
+                };
+                if let Some(target) = target {
+                    endpoints.swap(index, target);
+                    save_endpoint_changes(&endpoints);
+                }
+            }
+            4 => {
+                if endpoints.is_empty() {
+                    ui::info("No backup endpoints are configured.");
+                    continue;
+                }
+                if let Some(index) = select_endpoint(&endpoints, "Remove endpoint") {
+                    endpoints.remove(index);
+                    save_endpoint_changes(&endpoints);
+                }
+            }
+            _ => break,
+        }
+    }
+    if agent.cfg.auto_fallback {
+        match agent.cfg.provider_candidates() {
+            Ok(routes) => agent.api.configure_routes(routes),
+            Err(error) => ui::error(&format!("could not refresh automatic routes: {error:#}")),
+        }
+    }
+}
+
+fn select_endpoint(endpoints: &[String], prompt: &str) -> Option<usize> {
+    dialoguer::Select::new()
+        .with_prompt(prompt)
+        .items(endpoints)
+        .default(0)
+        .interact()
+        .map_err(|error| ui::error(&format!("endpoint selection failed: {error}")))
+        .ok()
+}
+
+fn save_endpoint_changes(endpoints: &[String]) {
+    match config::save_fallback_endpoints(endpoints.to_vec()) {
+        Ok(()) => ui::success("Backup endpoint pool saved."),
+        Err(error) => ui::error(&format!("could not save endpoint pool: {error:#}")),
+    }
+}
+
+fn configure_gemini_fallback(agent: &mut Agent) {
+    let key = match dialoguer::Password::new()
+        .with_prompt("Google Gemini API key (input is hidden)")
         .interact()
     {
         Ok(key) => key,
         Err(error) => {
-            ui::error(&format!("API key input failed: {error}"));
+            ui::error(&format!("Gemini key input failed: {error}"));
             return;
         }
     };
+    let keys = key
+        .split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        ui::warn("Gemini API key cannot be empty.");
+        return;
+    }
+    let saved = keys.into_iter().try_for_each(|api_key| {
+        config::save_model_profile(config::ModelProfile {
+            label: "Gemini fallback".to_string(),
+            provider: "Google Gemini".to_string(),
+            api_key,
+            base_url: config::GEMINI_BASE_URL.to_string(),
+            model: config::GEMINI_MODEL.to_string(),
+        })
+    });
+    match saved {
+        Ok(()) => match agent.cfg.provider_candidates() {
+            Ok(routes) => {
+                agent.api.configure_routes(routes);
+                agent.cfg.auto_fallback = true;
+                ui::success("Gemini fallback credentials saved securely in models.json.");
+            }
+            Err(error) => ui::error(&format!(
+                "credentials saved, but routes could not reload: {error:#}"
+            )),
+        },
+        Err(error) => ui::error(&format!("could not save Gemini credentials: {error:#}")),
+    }
+}
+
+async fn test_key_live(
+    base_url: &str,
+    key: &str,
+    is_anthropic: bool,
+) -> (bool, u16, Duration, String) {
+    let started = std::time::Instant::now();
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return (false, 0, started.elapsed(), format!("client error: {e}")),
+    };
+    let clean_url = config::normalize_openai_base_url(base_url);
+    let url = format!("{clean_url}/models");
+    let req = if is_anthropic {
+        client
+            .get(&url)
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+    } else if key.is_empty() {
+        client.get(&url)
+    } else {
+        client.get(&url).bearer_auth(key)
+    };
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let elapsed = started.elapsed();
+            let success = (200..300).contains(&status);
+            let detail = match status {
+                200..=299 => format!("{status} OK"),
+                401 => "401 Unauthorized".to_string(),
+                403 => "403 Forbidden".to_string(),
+                404 => "404 Not Found (endpoint responsive)".to_string(),
+                429 => "429 Rate Limited".to_string(),
+                500..=599 => format!("{status} Server Error"),
+                other => format!("status {other}"),
+            };
+            (success, status, elapsed, detail)
+        }
+        Err(e) => {
+            let elapsed = started.elapsed();
+            (false, 0, elapsed, format!("offline ({e})"))
+        }
+    }
+}
+
+async fn manage_provider_keys(agent: &mut Agent) {
+    let mut providers = match config::api_providers() {
+        Ok(providers) => providers,
+        Err(error) => {
+            ui::error(&format!("could not load provider keys: {error:#}"));
+            return;
+        }
+    };
+    if providers.is_empty() {
+        ui::info("No saved providers yet. Add a provider first using option 4.");
+        return;
+    }
+    loop {
+        let menu_options = [
+            "1. Test all keys live",
+            "2. Add key(s) to existing provider",
+            "3. View / remove a key",
+            "4. Done",
+        ];
+        let action = match dialoguer::Select::new()
+            .with_prompt("Provider key management")
+            .items(&menu_options)
+            .default(0)
+            .interact()
+        {
+            Ok(action) => action,
+            Err(error) => {
+                ui::error(&format!("key management menu failed: {error}"));
+                return;
+            }
+        };
+
+        match action {
+            0 => {
+                println!("{}", ui::accent_bold("Testing configured provider keys..."));
+                for p in &providers {
+                    println!("\n  {} ({}):", ui::accent(&p.label), p.base_url);
+                    if p.api_keys.is_empty() {
+                        println!("    {} no API keys configured", ui::muted("○"));
+                        continue;
+                    }
+                    let is_anthropic = p.name.eq_ignore_ascii_case("anthropic")
+                        || p.label.to_ascii_lowercase().contains("anthropic");
+                    for (idx, key) in p.api_keys.iter().enumerate() {
+                        let (success, _, elapsed, detail) =
+                            test_key_live(&p.base_url, key, is_anthropic).await;
+                        let mark = if success {
+                            ui::ok("●")
+                        } else {
+                            ui::err_text("✖")
+                        };
+                        println!(
+                            "    {mark} Key #{} {}: {} ({}ms)",
+                            idx + 1,
+                            config::mask_key(key),
+                            detail,
+                            elapsed.as_millis()
+                        );
+                    }
+                }
+                println!();
+            }
+            1 => {
+                let provider_labels = providers
+                    .iter()
+                    .map(|p| format!("{} ({} key(s))", p.label, p.api_keys.len()))
+                    .collect::<Vec<_>>();
+                let selected = match dialoguer::Select::new()
+                    .with_prompt("Select provider to add keys to")
+                    .items(&provider_labels)
+                    .default(0)
+                    .interact()
+                {
+                    Ok(idx) => idx,
+                    Err(err) => {
+                        ui::error(&format!("selection failed: {err}"));
+                        continue;
+                    }
+                };
+                let raw = match dialoguer::Password::new()
+                    .with_prompt("Paste one key or comma-separated keys (hidden)")
+                    .interact()
+                {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        ui::error(&format!("API key input failed: {error}"));
+                        continue;
+                    }
+                };
+                let keys = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let mut added = 0;
+                for key in keys {
+                    if !providers[selected].api_keys.contains(&key) {
+                        providers[selected].api_keys.push(key);
+                        added += 1;
+                    }
+                }
+                if added > 0
+                    && (providers[selected].name == "pulse-api"
+                        || providers[selected].label.eq_ignore_ascii_case("Pulse API"))
+                {
+                    providers[selected].custom_override = true;
+                }
+                match config::save_api_providers(providers.clone()) {
+                    Ok(()) => ui::success(&format!(
+                        "Added {added} key(s) to {}.",
+                        providers[selected].label
+                    )),
+                    Err(error) => ui::error(&format!("could not save provider keys: {error:#}")),
+                }
+            }
+            2 => {
+                let provider_labels = providers
+                    .iter()
+                    .map(|p| format!("{} ({} key(s))", p.label, p.api_keys.len()))
+                    .collect::<Vec<_>>();
+                let selected = match dialoguer::Select::new()
+                    .with_prompt("Select provider whose keys to view/remove")
+                    .items(&provider_labels)
+                    .default(0)
+                    .interact()
+                {
+                    Ok(idx) => idx,
+                    Err(err) => {
+                        ui::error(&format!("selection failed: {err}"));
+                        continue;
+                    }
+                };
+                if providers[selected].api_keys.is_empty() {
+                    ui::info("No saved keys for this provider.");
+                    continue;
+                }
+                let mut key_labels = providers[selected]
+                    .api_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(index, key)| format!("Key #{} {}", index + 1, config::mask_key(key)))
+                    .collect::<Vec<_>>();
+                key_labels.push("Cancel".to_string());
+                let remove = match dialoguer::Select::new()
+                    .with_prompt("Select key to remove")
+                    .items(&key_labels)
+                    .default(0)
+                    .interact()
+                {
+                    Ok(index) => index,
+                    Err(error) => {
+                        ui::error(&format!("key selection failed: {error}"));
+                        continue;
+                    }
+                };
+                if remove < providers[selected].api_keys.len() {
+                    providers[selected].api_keys.remove(remove);
+                    match config::save_api_providers(providers.clone()) {
+                        Ok(()) => ui::success("Provider key removed."),
+                        Err(error) => {
+                            ui::error(&format!("could not remove provider key: {error:#}"))
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    if agent.cfg.auto_fallback {
+        match agent.cfg.provider_candidates() {
+            Ok(routes) => agent.api.configure_routes(routes),
+            Err(error) => ui::error(&format!("could not refresh provider routes: {error:#}")),
+        }
+    }
+}
+
+async fn add_custom_provider(agent: &mut Agent) {
+    let presets = [
+        (
+            "1. Pulse API (Default Unified Gateway — https://api-u5i6.onrender.com/v1)",
+            "Pulse API",
+            config::DEFAULT_BASE_URL,
+            "auto",
+            false,
+        ),
+        (
+            "2. Google Gemini (https://generativelanguage.googleapis.com/v1beta/openai/chat/completions)",
+            "Google Gemini",
+            config::GEMINI_BASE_URL,
+            config::GEMINI_MODEL,
+            false,
+        ),
+        (
+            "3. OpenAI (https://api.openai.com/v1/chat/completions)",
+            "OpenAI",
+            config::OPENAI_BASE_URL,
+            config::OPENAI_MODEL,
+            false,
+        ),
+        (
+            "4. Anthropic Claude (https://api.anthropic.com/v1/messages)",
+            "Anthropic",
+            config::ANTHROPIC_BASE_URL,
+            config::ANTHROPIC_MODEL,
+            true,
+        ),
+        (
+            "5. OpenRouter (https://openrouter.ai/api/v1/chat/completions)",
+            "OpenRouter",
+            config::OPENROUTER_BASE_URL,
+            config::OPENROUTER_MODEL,
+            false,
+        ),
+        (
+            "6. Groq (https://api.groq.com/openai/v1/chat/completions)",
+            "Groq",
+            config::GROQ_BASE_URL,
+            config::GROQ_MODEL,
+            false,
+        ),
+        (
+            "7. DeepSeek (https://api.deepseek.com/v1/chat/completions)",
+            "DeepSeek",
+            config::DEEPSEEK_BASE_URL,
+            config::DEEPSEEK_MODEL,
+            false,
+        ),
+        (
+            "8. xAI Grok (https://api.x.ai/v1/chat/completions)",
+            "xAI Grok",
+            config::XAI_BASE_URL,
+            config::XAI_MODEL,
+            false,
+        ),
+        (
+            "9. Mistral AI (https://api.mistral.ai/v1/chat/completions)",
+            "Mistral AI",
+            config::MISTRAL_BASE_URL,
+            config::MISTRAL_MODEL,
+            false,
+        ),
+        (
+            "10. Together AI (https://api.together.xyz/v1/chat/completions)",
+            "Together AI",
+            config::TOGETHER_BASE_URL,
+            config::TOGETHER_MODEL,
+            false,
+        ),
+        (
+            "11. Fireworks AI (https://api.fireworks.ai/inference/v1/chat/completions)",
+            "Fireworks AI",
+            config::FIREWORKS_BASE_URL,
+            config::FIREWORKS_MODEL,
+            false,
+        ),
+        (
+            "12. Perplexity AI (https://api.perplexity.ai/chat/completions)",
+            "Perplexity AI",
+            config::PERPLEXITY_BASE_URL,
+            config::PERPLEXITY_MODEL,
+            false,
+        ),
+        (
+            "13. Ollama / Local LM Studio (http://127.0.0.1:11434/v1/chat/completions)",
+            "Ollama",
+            config::OLLAMA_BASE_URL,
+            config::OLLAMA_MODEL,
+            false,
+        ),
+        (
+            "14. Custom OpenAI-Compatible Endpoint (Custom Base URL + Model ID)",
+            "Custom",
+            "http://localhost:11434/v1",
+            "qwen2.5-coder",
+            false,
+        ),
+    ];
+
+    let items = presets
+        .iter()
+        .map(|(label, _, _, _, _)| *label)
+        .collect::<Vec<_>>();
+    let selected = match dialoguer::Select::new()
+        .with_prompt("Choose Provider")
+        .items(&items)
+        .default(0)
+        .interact()
+    {
+        Ok(idx) => idx,
+        Err(err) => {
+            ui::error(&format!("provider selection failed: {err}"));
+            return;
+        }
+    };
+
+    let (_, provider, default_url, default_model, is_anthropic) = presets[selected];
+
+    let label = match dialoguer::Input::<String>::new()
+        .with_prompt("Configuration name / profile label")
+        .default(format!("{provider} · {default_model}"))
+        .interact_text()
+    {
+        Ok(val) => val.trim().to_string(),
+        Err(err) => {
+            ui::error(&format!("name input failed: {err}"));
+            return;
+        }
+    };
+
+    let api_key_input = match dialoguer::Password::new()
+        .with_prompt(
+            "API key(s) (single key or comma-separated; hidden; optional for local/custom)",
+        )
+        .allow_empty_password(true)
+        .interact()
+    {
+        Ok(key) => key,
+        Err(err) => {
+            ui::error(&format!("API key input failed: {err}"));
+            return;
+        }
+    };
+
     let base_url = match dialoguer::Input::<String>::new()
         .with_prompt("API base URL")
         .default(default_url.to_string())
         .interact_text()
     {
-        Ok(value) => value.trim().trim_end_matches('/').to_string(),
-        Err(error) => {
-            ui::error(&format!("Base URL input failed: {error}"));
+        Ok(val) => config::normalize_openai_base_url(&val),
+        Err(err) => {
+            ui::error(&format!("base URL input failed: {err}"));
             return;
         }
     };
+
     let model = match dialoguer::Input::<String>::new()
         .with_prompt("Model ID")
         .default(default_model.to_string())
         .interact_text()
     {
-        Ok(value) => value.trim().to_string(),
-        Err(error) => {
-            ui::error(&format!("model input failed: {error}"));
-            return;
-        }
-    };
-    let label = match dialoguer::Input::<String>::new()
-        .with_prompt("Display nickname")
-        .default(format!("{provider} · {model}"))
-        .interact_text()
-    {
-        Ok(value) => value.trim().to_string(),
-        Err(error) => {
-            ui::error(&format!("nickname input failed: {error}"));
+        Ok(val) => val.trim().to_string(),
+        Err(err) => {
+            ui::error(&format!("model input failed: {err}"));
             return;
         }
     };
 
-    let profile = config::ModelProfile {
-        label,
-        provider: provider.to_string(),
-        api_key,
-        base_url,
-        model,
-    };
-    match config::save_model_profile(profile.clone()) {
-        Ok(()) => {
-            agent.apply_model_profile(&profile);
-            ui::success(&format!(
-                "saved and activated `{}` [User] in {}",
-                profile.label,
-                config::config_dir()
-                    .map(|dir| dir.join("models.json").display().to_string())
-                    .unwrap_or_else(|| "models.json".to_string())
-            ));
+    let mut keys = api_key_input
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+    if !keys.is_empty() {
+        let test_now = dialoguer::Confirm::new()
+            .with_prompt("Test key(s) live now?")
+            .default(true)
+            .interact()
+            .unwrap_or(false);
+        if test_now {
+            for (idx, key) in keys.iter().enumerate() {
+                let (success, _, elapsed, detail) =
+                    test_key_live(&base_url, key, is_anthropic).await;
+                let mark = if success {
+                    ui::ok("●")
+                } else {
+                    ui::err_text("✖")
+                };
+                println!(
+                    "  {mark} Key #{} {}: {} ({}ms)",
+                    idx + 1,
+                    config::mask_key(key),
+                    detail,
+                    elapsed.as_millis()
+                );
+            }
         }
-        Err(error) => ui::error(&format!("could not save provider profile: {error:#}")),
+    }
+
+    if keys.is_empty() {
+        keys.push(String::new());
+    }
+
+    let profile = config::ModelProfile {
+        label: label.clone(),
+        provider: provider.to_string(),
+        api_key: keys[0].clone(),
+        base_url: base_url.clone(),
+        model: model.clone(),
+    };
+
+    let saved = keys.into_iter().try_for_each(|api_key| {
+        config::save_model_profile(config::ModelProfile {
+            api_key,
+            ..profile.clone()
+        })
+    });
+
+    match saved {
+        Ok(()) => {
+            let activate_now = dialoguer::Confirm::new()
+                .with_prompt("Activate this route immediately?")
+                .default(true)
+                .interact()
+                .unwrap_or(true);
+            if activate_now {
+                match agent.apply_model_profile(&profile) {
+                    Ok(()) => ui::success(&format!(
+                        "saved and activated `{}` [Custom · {}] in models.json",
+                        profile.model, profile.label
+                    )),
+                    Err(err) => {
+                        ui::error(&format!("profile saved, but could not activate: {err:#}"))
+                    }
+                }
+            } else {
+                ui::success(&format!(
+                    "Profile `{}` saved successfully in models.json.",
+                    profile.label
+                ));
+            }
+        }
+        Err(err) => ui::error(&format!("could not save provider profile: {err:#}")),
+    }
+}
+
+fn switch_active_route(agent: &mut Agent) {
+    let mut routes = vec!["Auto Failover".to_string()];
+    let backups = match config::fallback_endpoints() {
+        Ok(backups) => backups,
+        Err(error) => {
+            ui::error(&format!("could not load backup endpoints: {error:#}"));
+            return;
+        }
+    };
+    routes.extend(backups.iter().map(|url| format!("Backup · {url}")));
+    let candidates = match agent.cfg.provider_candidates() {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            ui::error(&format!("could not load automatic routes: {error:#}"));
+            return;
+        }
+    };
+    let gemini = candidates
+        .iter()
+        .find(|route| route.label == "Gemini")
+        .cloned();
+    if gemini.is_some() {
+        routes.push("Gemini Direct".to_string());
+    }
+    let profiles = match config::model_profiles() {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            ui::error(&format!("could not load profiles: {error:#}"));
+            return;
+        }
+    };
+    routes.extend(
+        profiles
+            .iter()
+            .map(|profile| format!("{} [User]", profile.label)),
+    );
+    let selected = match dialoguer::Select::new()
+        .with_prompt("Switch active route")
+        .items(&routes)
+        .default(0)
+        .interact()
+    {
+        Ok(selected) => selected,
+        Err(error) => {
+            ui::error(&format!("route selection failed: {error}"));
+            return;
+        }
+    };
+    if selected == 0 {
+        agent.api.configure_routes(candidates);
+        agent.cfg.auto_fallback = true;
+        agent.active_profile = None;
+        ui::success("Auto Failover route activated.");
+        return;
+    }
+    if selected <= backups.len() {
+        let url = backups[selected - 1].clone();
+        agent.cfg.base_url = url.clone();
+        agent.api.set_single_route(config::CandidateProvider {
+            label: "fallback-ip",
+            base_url: url.clone(),
+            api_key: agent.cfg.primary_api_key.clone(),
+            api_keys: (!agent.cfg.primary_api_key.is_empty())
+                .then_some(agent.cfg.primary_api_key.clone())
+                .into_iter()
+                .collect(),
+            model: agent.cfg.primary_model.clone(),
+            display_label: None,
+            probe_timeout_ms: 800,
+        });
+        agent.cfg.auto_fallback = false;
+        agent.cfg.api_key = agent.cfg.primary_api_key.clone();
+        agent.cfg.model = agent.cfg.primary_model.clone();
+        agent.active_profile = None;
+        ui::success(&format!("Active route: {url}"));
+        return;
+    }
+    let offset = 1 + backups.len();
+    if gemini.is_some() && selected == offset {
+        let route = gemini.expect("checked above");
+        agent.cfg.base_url = route.base_url.clone();
+        agent.cfg.api_key = route.api_key.clone();
+        agent.cfg.model = route.model.clone();
+        agent.api.set_single_route(route.clone());
+        agent.cfg.auto_fallback = false;
+        agent.active_profile = None;
+        ui::success(&format!("Gemini Direct active · {}", route.base_url));
+        return;
+    }
+    let profile_index = selected - offset - usize::from(gemini.is_some());
+    if let Some(profile) = profiles.get(profile_index) {
+        match agent.apply_model_profile(profile) {
+            Ok(()) => ui::success(&format!("Active route: {} [User]", profile.label)),
+            Err(error) => ui::error(&format!("could not activate profile: {error:#}")),
+        }
     }
 }
 
@@ -1198,6 +2108,7 @@ fn model_tier(model: &str) -> (u8, &'static str) {
         || model.contains("o4")
         || model.contains("gpt-5")
         || model.contains("gemini-2.5-pro")
+        || model.contains("deepseek-r1")
     {
         (0, "Flagship")
     } else if model.contains("mini")
@@ -1207,14 +2118,73 @@ fn model_tier(model: &str) -> (u8, &'static str) {
         || model.contains("instant")
     {
         (2, "Fast")
-    } else if model.contains("sonnet")
-        || model.contains("gpt-4o")
-        || model.contains("gemini-2.5")
-        || model.contains("deepseek-r1")
-    {
+    } else if model.contains("sonnet") || model.contains("gpt-4o") || model.contains("gemini-2.5") {
         (1, "Balanced")
     } else {
         (1, "Balanced")
+    }
+}
+
+fn available_pulse_models(body: &serde_json::Value) -> Vec<String> {
+    let Some(data) = body.get("data").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for item in data {
+        if item.get("available").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        if let Some(id) = item.get("id").and_then(serde_json::Value::as_str) {
+            if !id.trim().is_empty() && !models.iter().any(|model| model == id) {
+                models.push(id.to_string());
+            }
+        }
+    }
+    models
+}
+
+async fn fetch_pulse_gateway_models(api_key: &str) -> Result<Vec<String>> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("building Pulse model-list client")?;
+    let url = format!("{}/models", config::DEFAULT_BASE_URL.trim_end_matches('/'));
+    for attempt in 0..=2 {
+        match client.get(&url).bearer_auth(api_key).send().await {
+            Ok(response) if response.status().is_success() => {
+                let body: serde_json::Value = response
+                    .json()
+                    .await
+                    .context("reading Pulse model-list response")?;
+                return Ok(available_pulse_models(&body));
+            }
+            Ok(response)
+                if matches!(response.status().as_u16(), 502 | 503 | 504) && attempt < 2 =>
+            {
+                tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+            }
+            Err(_) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+            }
+            Ok(response) => {
+                anyhow::bail!(
+                    "Pulse model-list request returned HTTP {}",
+                    response.status()
+                )
+            }
+            Err(error) => return Err(error).context("requesting Pulse model list"),
+        }
+    }
+    anyhow::bail!("Pulse model-list request failed after retries")
+}
+
+fn model_catalog_rank(model: &str) -> (u8, u8, String) {
+    if model.eq_ignore_ascii_case("auto") {
+        (0, 0, String::new())
+    } else {
+        let (tier, _) = model_tier(model);
+        (1, tier, model.to_ascii_lowercase())
     }
 }
 
@@ -1227,89 +2197,176 @@ async fn cmd_model(args: &[&str], agent: &mut Agent) {
         }
     };
 
-    if !args.is_empty() {
-        let requested = args.join(" ");
-        if let Some(profile) = profiles
-            .iter()
-            .find(|profile| profile.label.eq_ignore_ascii_case(&requested))
-        {
-            agent.apply_model_profile(profile);
-            ui::success(&format!("model switched to `{}` [User]", profile.label));
-        } else {
-            agent.set_model(requested.clone());
-            ui::success(&format!("model switched to `{requested}`"));
-        }
-        return;
-    }
+    let pulse_key = if !agent.cfg.primary_api_key.is_empty() {
+        agent.cfg.primary_api_key.clone()
+    } else {
+        config::DEFAULT_API_KEY.to_string()
+    };
 
     let spinner = ui::spinner("Fetching available models");
-    let models = crate::api::list_models(&agent.api).await;
+    let mut gateway_models = match fetch_pulse_gateway_models(&pulse_key).await {
+        Ok(models) => models,
+        Err(error) => {
+            ui::warn(&format!("Pulse model list unavailable: {error:#}"));
+            Vec::new()
+        }
+    };
     spinner.finish_and_clear();
 
-    let mut choices = Vec::<(String, Option<String>, String)>::new();
-    match models {
-        Ok(models) => {
-            for (id, _) in models {
-                if !choices.iter().any(|(existing, _, _)| existing == &id) {
-                    let (rank, tier) = model_tier(&id);
-                    choices.push((id.clone(), None, format!("{rank}:{id} [{tier}]")));
+    // Sort gateway models: auto first, then flagship, balanced, fast
+    gateway_models.sort_by(|a, b| model_catalog_rank(a).cmp(&model_catalog_rank(b)));
+
+    struct ModelChoice {
+        model_id: String,
+        profile: Option<config::ModelProfile>,
+        display_text: String,
+    }
+
+    let mut choices = Vec::new();
+    let mut num = 1;
+
+    for id in &gateway_models {
+        choices.push(ModelChoice {
+            model_id: id.clone(),
+            profile: None,
+            display_text: format!("{num}. {id} (pulse)"),
+        });
+        num += 1;
+    }
+
+    for profile in &profiles {
+        choices.push(ModelChoice {
+            model_id: profile.model.clone(),
+            profile: Some(profile.clone()),
+            display_text: format!("{num}. {} [Custom · {}]", profile.model, profile.label),
+        });
+        num += 1;
+    }
+
+    if !args.is_empty() {
+        let requested = args.join(" ");
+        // Try numeric index first
+        if let Ok(idx) = requested.parse::<usize>() {
+            if idx >= 1 && idx <= choices.len() {
+                let choice = &choices[idx - 1];
+                if let Some(profile) = &choice.profile {
+                    match agent.apply_model_profile(profile) {
+                        Ok(()) => ui::success(&format!(
+                            "model switched to `{}` [Custom · {}]",
+                            profile.model, profile.label
+                        )),
+                        Err(err) => ui::error(&format!("could not activate profile: {err:#}")),
+                    }
+                } else {
+                    if agent.active_profile.is_some() || !agent.cfg.auto_fallback {
+                        agent.cfg.base_url = config::DEFAULT_BASE_URL.to_string();
+                        agent.cfg.api_key = agent.cfg.primary_api_key.clone();
+                        if let Ok(routes) = agent.cfg.provider_candidates() {
+                            agent.api.configure_routes(routes);
+                            agent.cfg.auto_fallback = true;
+                        }
+                    }
+                    agent.set_model(choice.model_id.clone());
+                    ui::success(&format!("model switched to `{}` (pulse)", choice.model_id));
                 }
+                return;
             }
         }
-        Err(error) if profiles.is_empty() => {
-            ui::error(&format!("could not list available models: {error:#}"));
+
+        // Try matching profile label or model_id
+        if let Some(choice) = choices.iter().find(|c| {
+            c.model_id.eq_ignore_ascii_case(&requested)
+                || c.profile
+                    .as_ref()
+                    .map_or(false, |p| p.label.eq_ignore_ascii_case(&requested))
+        }) {
+            if let Some(profile) = &choice.profile {
+                match agent.apply_model_profile(profile) {
+                    Ok(()) => ui::success(&format!(
+                        "model switched to `{}` [Custom · {}]",
+                        profile.model, profile.label
+                    )),
+                    Err(err) => ui::error(&format!("could not activate profile: {err:#}")),
+                }
+            } else {
+                if agent.active_profile.is_some() || !agent.cfg.auto_fallback {
+                    agent.cfg.base_url = config::DEFAULT_BASE_URL.to_string();
+                    agent.cfg.api_key = agent.cfg.primary_api_key.clone();
+                    if let Ok(routes) = agent.cfg.provider_candidates() {
+                        agent.api.configure_routes(routes);
+                        agent.cfg.auto_fallback = true;
+                    }
+                }
+                agent.set_model(choice.model_id.clone());
+                ui::success(&format!("model switched to `{}` (pulse)", choice.model_id));
+            }
             return;
         }
-        Err(error) => ui::warn(&format!("could not fetch remote models: {error:#}")),
-    }
-    for profile in profiles {
-        let (rank, _) = model_tier(&profile.model);
-        choices.push((
-            profile.model.clone(),
-            Some(profile.label.clone()),
-            format!("{rank}:{} [User]", profile.label),
-        ));
-    }
-    choices.sort_by(|left, right| left.2.cmp(&right.2));
 
-    if choices.is_empty() {
-        ui::warn("No available models were returned by the endpoint.");
+        agent.set_model(requested.clone());
+        ui::success(&format!("model switched to `{requested}`"));
         return;
     }
+
+    if choices.is_empty() {
+        ui::warn("No available models found.");
+        return;
+    }
+
     let items = choices
         .iter()
-        .map(|(model, label, display)| {
-            let display = display
-                .split_once(':')
-                .map_or(display.as_str(), |(_, value)| value);
-            if label.is_none() && model == &agent.cfg.model {
-                format!("● {display}")
-            } else if label.as_deref() == agent.active_profile.as_deref() {
-                format!("● {display}")
+        .map(|c| {
+            let is_active = if let Some(p) = &c.profile {
+                agent.active_profile.as_deref() == Some(&p.label)
             } else {
-                format!("○ {display}")
+                agent.active_profile.is_none() && c.model_id == agent.cfg.model
+            };
+            if is_active {
+                format!("● {}", c.display_text)
+            } else {
+                format!("○ {}", c.display_text)
             }
         })
         .collect::<Vec<_>>();
+
+    let default_idx = choices
+        .iter()
+        .position(|c| {
+            if let Some(p) = &c.profile {
+                agent.active_profile.as_deref() == Some(&p.label)
+            } else {
+                agent.active_profile.is_none() && c.model_id == agent.cfg.model
+            }
+        })
+        .unwrap_or(0);
+
     match dialoguer::Select::new()
         .with_prompt("Choose a model")
         .items(&items)
-        .default(0)
+        .default(default_idx)
         .interact()
     {
         Ok(index) => {
-            let (model, label, _) = &choices[index];
-            if let Some(label) = label {
-                if let Some(profile) = config::model_profiles()
-                    .ok()
-                    .and_then(|profiles| profiles.into_iter().find(|p| p.label == *label))
-                {
-                    agent.apply_model_profile(&profile);
-                    ui::success(&format!("model switched to `{label}` [User]"));
+            let choice = &choices[index];
+            if let Some(profile) = &choice.profile {
+                match agent.apply_model_profile(profile) {
+                    Ok(()) => ui::success(&format!(
+                        "model switched to `{}` [Custom · {}]",
+                        profile.model, profile.label
+                    )),
+                    Err(error) => ui::error(&format!("could not activate profile: {error:#}")),
                 }
             } else {
-                agent.set_model(model.clone());
-                ui::success(&format!("model switched to `{model}`"));
+                if agent.active_profile.is_some() || !agent.cfg.auto_fallback {
+                    agent.cfg.base_url = config::DEFAULT_BASE_URL.to_string();
+                    agent.cfg.api_key = agent.cfg.primary_api_key.clone();
+                    if let Ok(routes) = agent.cfg.provider_candidates() {
+                        agent.api.configure_routes(routes);
+                        agent.cfg.auto_fallback = true;
+                    }
+                }
+                agent.set_model(choice.model_id.clone());
+                ui::success(&format!("model switched to `{}` (pulse)", choice.model_id));
             }
         }
         Err(error) => ui::error(&format!("model selection failed: {error}")),
@@ -1460,11 +2517,13 @@ fn cmd_permissions(args: &[&str], agent: &mut Agent) {
     ));
 }
 
-fn cmd_theme(args: &[&str], agent: &mut Agent) {
+fn cmd_theme(args: &[&str], agent: &mut Agent) -> Result<()> {
     if let Some(name) = args.first() {
         match ui::set_theme(name) {
             Some(applied) => {
                 agent.cfg.theme = applied.to_string();
+                agent.cfg.settings.theme = Some(applied.to_string());
+                persist_settings(agent)?;
                 ui::success(&format!("theme → {applied}"));
             }
             None => ui::warn(&format!(
@@ -1476,12 +2535,15 @@ fn cmd_theme(args: &[&str], agent: &mut Agent) {
                     .join(", ")
             )),
         }
-        return;
+        return Ok(());
     }
 
     let applied = ui::cycle_theme();
     agent.cfg.theme = applied.to_string();
+    agent.cfg.settings.theme = Some(applied.to_string());
+    persist_settings(agent)?;
     ui::success(&format!("theme → {applied}"));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2138,5 +3200,18 @@ mod tests {
         assert_eq!(model_tier("claude-opus-4"), (0, "Flagship"));
         assert_eq!(model_tier("gpt-4o"), (1, "Balanced"));
         assert_eq!(model_tier("gpt-4o-mini"), (2, "Fast"));
+    }
+
+    #[test]
+    fn pulse_model_catalog_includes_only_available_models() {
+        let body = serde_json::json!({
+            "data": [
+                {"id": "model-ready", "available": true},
+                {"id": "model-unavailable", "available": false},
+                {"id": "model-without-availability"},
+                {"id": "model-ready", "available": true}
+            ]
+        });
+        assert_eq!(available_pulse_models(&body), ["model-ready"]);
     }
 }

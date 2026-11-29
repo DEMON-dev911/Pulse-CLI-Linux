@@ -26,14 +26,100 @@ const MAX_WALK_ENTRIES: usize = 2000;
 const MAX_GREP_HITS: usize = 300;
 const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 
-fn show_diff(ctx: &ToolContext, path: &str, old: &str, new: &str) -> (usize, usize) {
+fn show_diff(ctx: &mut ToolContext, path: &str, old: &str, new: &str) -> (usize, usize) {
     if ctx.quiet {
         let (rendered, added, removed) = ui::diff::format_diff(path, old, new);
         eprint!("{rendered}");
         (added, removed)
+    } else if ctx.diffs_shown_this_turn == 0 {
+        ctx.diffs_shown_this_turn += 1;
+        ui::diff::print_compact_diff(path, old, new)
     } else {
-        ui::print_diff(path, old, new)
+        ctx.diffs_shown_this_turn += 1;
+        let diff = similar::TextDiff::from_lines(old, new);
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for c in diff.iter_all_changes() {
+            match c.tag() {
+                similar::ChangeTag::Insert => added += 1,
+                similar::ChangeTag::Delete => removed += 1,
+                similar::ChangeTag::Equal => {}
+            }
+        }
+        (added, removed)
     }
+}
+
+fn detect_package_json_frameworks(content: &str) -> String {
+    let mut detected = Vec::new();
+    if content.contains("\"next\"") {
+        detected.push("Next.js 15");
+    }
+    if content.contains("\"tailwindcss\"") {
+        detected.push("Tailwind CSS");
+    }
+    if content.contains("\"react\"") && !detected.contains(&"Next.js 15") {
+        detected.push("React");
+    }
+    if content.contains("\"vue\"") {
+        detected.push("Vue");
+    }
+    if content.contains("\"svelte\"") {
+        detected.push("Svelte");
+    }
+    if content.contains("\"vite\"") {
+        detected.push("Vite");
+    }
+    if content.contains("\"astro\"") {
+        detected.push("Astro");
+    }
+    if content.contains("\"typescript\"") {
+        detected.push("TypeScript");
+    }
+    detected.join(", ")
+}
+
+fn detect_cargo_toml_crates(content: &str) -> String {
+    let mut detected = Vec::new();
+    if content.contains("tokio") {
+        detected.push("Tokio");
+    }
+    if content.contains("axum") {
+        detected.push("Axum");
+    }
+    if content.contains("actix") {
+        detected.push("Actix");
+    }
+    if content.contains("crossterm") {
+        detected.push("Crossterm");
+    }
+    if content.contains("serde") {
+        detected.push("Serde");
+    }
+    detected.join(", ")
+}
+
+fn is_temp_build_path(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_lowercase();
+    const TEMP_PARTS: &[&str] = &[
+        "/target/",
+        "\\target\\",
+        "/node_modules/",
+        "\\node_modules\\",
+        "/dist/",
+        "\\dist\\",
+        "/build/",
+        "\\build\\",
+        "/.next/",
+        "\\.next\\",
+        "/.turbo/",
+        "\\.turbo\\",
+        "/.cache/",
+        "\\.cache\\",
+        "/tmp/",
+        "\\tmp\\",
+    ];
+    TEMP_PARTS.iter().any(|part| s.contains(part))
 }
 
 // ---------------------------------------------------------------------------
@@ -106,7 +192,23 @@ pub fn read_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         ));
     }
 
-    let summary = format!("{rel} · {} lines", end - start);
+    let summary = if rel.ends_with("package.json") {
+        let detected = detect_package_json_frameworks(&text);
+        if !detected.is_empty() {
+            format!("Read package.json (detected {detected})")
+        } else {
+            format!("Read package.json ({} lines)", total_lines)
+        }
+    } else if rel.ends_with("Cargo.toml") {
+        let detected = detect_cargo_toml_crates(&text);
+        if !detected.is_empty() {
+            format!("Read Cargo.toml (detected {detected})")
+        } else {
+            format!("Read Cargo.toml ({} lines)", total_lines)
+        }
+    } else {
+        format!("Read {rel} ({} lines)", end - start)
+    };
     let cap = MAX_TOOL_OUTPUT.min(ctx.max_read_bytes.max(1));
     Ok(ToolOutcome::success(summary, clamp_output(&out, cap)))
 }
@@ -133,13 +235,6 @@ pub fn write_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         ui::emit_tool_header("write", &serde_json::json!({ "path": &rel }));
     }
 
-    let previous = if existed {
-        fs::read_to_string(&path)
-            .with_context(|| format!("cannot read existing `{rel}` for a safe diff"))?
-    } else {
-        String::new()
-    };
-    show_diff(ctx, &rel, &previous, &content);
     if ctx.dry_run {
         return Ok(ToolOutcome::success(
             format!("dry run · {rel}"),
@@ -181,8 +276,12 @@ pub fn write_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         )
     })?;
 
-    let verb = if existed { "Updated" } else { "Created" };
-    let summary = format!("{verb} · {} ({})", rel, ui::human_size(content.len()));
+    let lines = content.lines().count();
+    let summary = if existed {
+        format!("Updating file {rel} ({lines} lines)")
+    } else {
+        format!("Creating file {rel} (+{lines} lines)")
+    };
 
     Ok(ToolOutcome::success(
         summary,
@@ -291,7 +390,7 @@ pub fn edit_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     ctx.push_snapshot_modified(path.clone(), original.clone().into_bytes());
     atomic_write(&path, updated.as_bytes())?;
 
-    let summary = format!("Applied 1 hunk · {rel} (+{added} -{removed})");
+    let summary = format!("Editing {rel} (+{added} / -{removed} lines)");
     Ok(ToolOutcome::success(
         summary,
         format!(
@@ -322,8 +421,6 @@ pub fn delete_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
 
     let previous_bytes =
         fs::read(&path).with_context(|| format!("cannot read `{rel}` for a safe diff"))?;
-    let previous = String::from_utf8_lossy(&previous_bytes);
-    show_diff(ctx, &rel, &previous, "");
     if ctx.dry_run {
         return Ok(ToolOutcome::success(
             format!("dry run · {rel}"),
@@ -331,12 +428,15 @@ pub fn delete_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         ));
     }
 
-    let approved = confirm(&format!("Delete `{rel}`?"), ctx)?;
-    if !approved {
-        return Ok(ToolOutcome::failure(
-            format!("denied · {rel}"),
-            "User declined to delete the file.".to_string(),
-        ));
+    let is_temp = is_temp_build_path(&path);
+    if !is_temp && !ctx.auto_accept() {
+        let approved = confirm(&format!("Pulse wants to delete file:\n  {rel}"), ctx)?;
+        if !approved {
+            return Ok(ToolOutcome::failure(
+                format!("denied · {rel}"),
+                "User declined to delete the file.".to_string(),
+            ));
+        }
     }
 
     // Snapshot so the deletion can be undone.
@@ -345,7 +445,7 @@ pub fn delete_file(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     fs::remove_file(&path).with_context(|| format!("failed to delete `{rel}`"))?;
 
     Ok(ToolOutcome::success(
-        format!("Deleted · {rel}"),
+        format!("Deleted {rel}"),
         format!("Deleted file `{rel}`."),
     ))
 }
@@ -420,11 +520,14 @@ pub fn list_dir(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
         out.push_str("… listing truncated\n");
     }
 
+    let rel_p = ui::rel_path(&ctx.project_root, &root);
+    let p_display = if rel_p.is_empty() || rel_p == "." {
+        ".".to_string()
+    } else {
+        rel_p
+    };
     Ok(ToolOutcome::success(
-        format!(
-            "{} · {shown} entries",
-            ui::rel_path(&ctx.project_root, &root)
-        ),
+        format!("Listed {p_display} ({shown} entries)"),
         clamp_output(&out, MAX_TOOL_OUTPUT),
     ))
 }
@@ -496,7 +599,7 @@ pub fn file_search(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     );
 
     Ok(ToolOutcome::success(
-        format!("{} match(es) · {pattern}", hits.len()),
+        format!("Searched {pattern} ({} matches)", hits.len()),
         clamp_output(&out, MAX_TOOL_OUTPUT),
     ))
 }
@@ -593,7 +696,7 @@ pub fn grep_search(args: &Value, ctx: &mut ToolContext) -> Result<ToolOutcome> {
     }
 
     Ok(ToolOutcome::success(
-        format!("{} hit(s) · {query}", hits.len()),
+        format!("Searched \"{query}\" ({} matches)", hits.len()),
         clamp_output(&out, MAX_TOOL_OUTPUT),
     ))
 }

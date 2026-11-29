@@ -9,14 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::{parse_usage, truncate, Message, StreamEvent, ToolDefinition, Usage};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CandidateProvider};
 
 /// A streaming + buffered client for an OpenAI-compatible router.
 #[derive(Clone)]
@@ -25,7 +25,12 @@ pub struct ApiClient {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
     anthropic: bool,
+    routes: Arc<Mutex<Vec<CandidateProvider>>>,
+    active_route: Arc<Mutex<usize>>,
+    active_key_indices: Arc<Mutex<Vec<usize>>>,
     rate_limits: Arc<Mutex<RateLimitSnapshot>>,
 }
 
@@ -60,7 +65,7 @@ impl ApiClient {
     /// Build a client from the resolved configuration.
     pub fn new(cfg: &AppConfig) -> Result<Self> {
         let client = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(cfg.request_timeout))
             // Persistent, pre-warmed connection pool: every turn after the first
             // reuses a warm socket, skipping the TCP/TLS handshake entirely.
@@ -72,14 +77,161 @@ impl ApiClient {
             .build()
             .context("failed to construct the HTTP client")?;
 
+        let initial = CandidateProvider {
+            label: crate::config::label_for_url(&cfg.base_url),
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            api_key: cfg.api_key.clone(),
+            api_keys: (!cfg.api_key.is_empty())
+                .then_some(cfg.api_key.clone())
+                .into_iter()
+                .collect(),
+            model: cfg.model.clone(),
+            display_label: None,
+            probe_timeout_ms: 800,
+        };
         Ok(Self {
             client,
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             api_key: cfg.api_key.clone(),
             model: cfg.model.clone(),
+            temperature: cfg.temperature,
+            max_tokens: cfg.max_tokens,
             anthropic: false,
+            routes: Arc::new(Mutex::new(vec![initial])),
+            active_route: Arc::new(Mutex::new(0)),
+            active_key_indices: Arc::new(Mutex::new(vec![0])),
             rate_limits: Arc::new(Mutex::new(RateLimitSnapshot::default())),
         })
+    }
+
+    /// Configure an automatic ordered route chain for inference requests.
+    pub fn configure_routes(&mut self, routes: Vec<CandidateProvider>) {
+        if routes.is_empty() {
+            return;
+        }
+        if let Ok(mut configured) = self.routes.lock() {
+            if let Ok(mut key_indices) = self.active_key_indices.lock() {
+                key_indices.resize(routes.len(), 0);
+                key_indices.truncate(routes.len());
+            }
+            *configured = routes;
+        }
+        if let Ok(mut active) = self.active_route.lock() {
+            *active = 0;
+        }
+    }
+
+    /// Pin the client to one route, disabling automatic failover.
+    pub fn set_single_route(&mut self, route: CandidateProvider) {
+        self.configure_routes(vec![route]);
+        self.base_url = self
+            .routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.first().map(|route| route.base_url.clone()))
+            .unwrap_or_else(|| self.base_url.clone());
+        self.api_key = self
+            .routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.first().map(|route| route.api_key.clone()))
+            .unwrap_or_else(|| self.api_key.clone());
+        self.model = self
+            .routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.first().map(|route| route.model.clone()))
+            .unwrap_or_else(|| self.model.clone());
+        self.anthropic = self
+            .routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.first().map(|route| route.label == "Anthropic"))
+            .unwrap_or(false);
+    }
+
+    fn ordered_routes(&self) -> Vec<(usize, CandidateProvider)> {
+        let routes = self
+            .routes
+            .lock()
+            .map(|routes| routes.clone())
+            .unwrap_or_default();
+        if routes.len() < 2 {
+            return routes.into_iter().enumerate().collect();
+        }
+        let active = self.active_route.lock().map(|index| *index).unwrap_or(0);
+        let active = active.min(routes.len() - 1);
+        (0..routes.len())
+            .map(|offset| {
+                let index = (active + offset) % routes.len();
+                (index, routes[index].clone())
+            })
+            .collect()
+    }
+
+    fn activate_route(&self, index: usize) {
+        if let Ok(mut active) = self.active_route.lock() {
+            *active = index;
+        }
+    }
+
+    fn activate_key(&self, route_index: usize, key_index: usize) {
+        if let Ok(mut indices) = self.active_key_indices.lock() {
+            if let Some(active) = indices.get_mut(route_index) {
+                *active = key_index;
+            }
+        }
+    }
+
+    fn preferred_key_index(&self, route_index: usize, key_count: usize) -> usize {
+        self.active_key_indices
+            .lock()
+            .ok()
+            .and_then(|indices| indices.get(route_index).copied())
+            .unwrap_or(0)
+            .min(key_count.saturating_sub(1))
+    }
+
+    fn ordered_keys(&self, route_index: usize, route: &CandidateProvider) -> Vec<(usize, String)> {
+        let keys = if route.api_keys.is_empty() {
+            vec![route.api_key.clone()]
+        } else {
+            route.api_keys.clone()
+        };
+        let first = self.preferred_key_index(route_index, keys.len());
+        (0..keys.len())
+            .map(|offset| {
+                let index = (first + offset) % keys.len();
+                (index, keys[index].clone())
+            })
+            .collect()
+    }
+
+    pub fn update_model(&mut self, model: String) {
+        self.model = model.clone();
+        let active = self.active_route.lock().map(|index| *index).unwrap_or(0);
+        if let Ok(mut routes) = self.routes.lock() {
+            for (index, route) in routes.iter_mut().enumerate() {
+                if route.label != "Gemini" || index == active {
+                    route.model = model.clone();
+                }
+            }
+        }
+    }
+
+    pub fn update_generation_settings(
+        &mut self,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+    ) {
+        self.temperature = temperature;
+        self.max_tokens = max_tokens;
+    }
+
+    pub fn active_route(&self) -> Option<CandidateProvider> {
+        let routes = self.routes.lock().ok()?;
+        let index = *self.active_route.lock().ok()?;
+        routes.get(index).cloned()
     }
 
     pub fn rate_limits(&self) -> RateLimitSnapshot {
@@ -95,21 +247,9 @@ impl ApiClient {
         }
     }
 
-    pub fn set_provider(&mut self, provider: &str) {
-        self.anthropic = provider.eq_ignore_ascii_case("anthropic");
-    }
-
     fn update_rate_limits(&self, headers: &reqwest::header::HeaderMap) {
         if let Ok(mut state) = self.rate_limits.lock() {
             state.update(headers);
-        }
-    }
-
-    pub(crate) fn chat_url(&self) -> String {
-        if self.anthropic {
-            format!("{}/messages", self.base_url)
-        } else {
-            format!("{}/chat/completions", self.base_url)
         }
     }
 
@@ -122,21 +262,43 @@ impl ApiClient {
     /// Returns `online (<code>)` for a 2xx response and `reachable (<code>)`
     /// for any other response the server bothered to answer.
     pub async fn probe(&self) -> Result<String> {
-        let fut = with_auth(
-            self.client.get(self.models_url()),
-            self.anthropic,
-            &self.api_key,
-        )
-        .send();
-        let resp = tokio::time::timeout(Duration::from_secs(4), fut)
-            .await
-            .map_err(|_| anyhow!("endpoint timed out"))?
-            .context("endpoint unreachable")?;
-        if resp.status().is_success() {
-            Ok(format!("online ({})", resp.status().as_u16()))
+        let is_remote = self.base_url.starts_with("https://")
+            || (!self.base_url.contains("127.0.0.1") && !self.base_url.contains("localhost"));
+        let timeout_dur = if is_remote {
+            Duration::from_secs(12)
         } else {
-            Ok(format!("reachable ({})", resp.status().as_u16()))
+            Duration::from_millis(800)
+        };
+        for attempt in 0..=2 {
+            let fut = with_auth(
+                self.client.get(self.models_url()),
+                self.anthropic,
+                &self.api_key,
+            )
+            .send();
+            match tokio::time::timeout(timeout_dur, fut).await {
+                Ok(Ok(resp)) => {
+                    let status = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        return Ok(format!("online ({status})"));
+                    } else if matches!(status, 502 | 503 | 504) && attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+                        continue;
+                    } else {
+                        return Ok(format!("reachable ({status})"));
+                    }
+                }
+                Ok(Err(_)) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+                }
+                Ok(Err(e)) => return Err(anyhow!("endpoint unreachable: {e}")),
+                Err(_) if attempt < 2 => {
+                    tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+                }
+                Err(_) => return Err(anyhow!("endpoint timed out")),
+            }
         }
+        Err(anyhow!("endpoint unreachable"))
     }
 
     /// Begin a streaming completion.
@@ -149,47 +311,102 @@ impl ApiClient {
         tools: Vec<ToolDefinition>,
         cancel: Arc<AtomicBool>,
     ) -> Result<mpsc::UnboundedReceiver<StreamEvent>> {
-        let payload = if self.anthropic {
-            anthropic_payload(&self.model, &messages, Some(&tools), true)?
-        } else {
-            let mut payload = json!({
-                "model": self.model,
-                "messages": messages,
-                "stream": true,
-                "stream_options": { "include_usage": true },
-            });
-            if !tools.is_empty() {
-                payload["tools"] = serde_json::to_value(&tools)?;
-                payload["tool_choice"] = json!("auto");
+        let mut response = None;
+        let mut active_anthropic = false;
+        'routes: for (index, route) in self.ordered_routes() {
+            let anthropic = route.provider_is_anthropic();
+            let chat_url = route.chat_url(anthropic);
+            let keys = self.ordered_keys(index, &route);
+            let key_count = keys.len();
+            let mut connection_failed = false;
+            for (key_offset, (key_index, api_key)) in keys.into_iter().enumerate() {
+                for attempt in 0..=2 {
+                    let payload = if anthropic {
+                        let mut payload = anthropic_payload(
+                            &route.model,
+                            &messages,
+                            Some(&tools),
+                            true,
+                            self.max_tokens,
+                        )?;
+                        if let Some(temperature) = self.temperature {
+                            payload["temperature"] = json!(temperature);
+                        }
+                        payload
+                    } else {
+                        let mut payload = json!({
+                            "model": route.model,
+                            "messages": messages,
+                            "stream": true,
+                            "stream_options": { "include_usage": true },
+                        });
+                        if !tools.is_empty() {
+                            payload["tools"] = serde_json::to_value(&tools)?;
+                            payload["tool_choice"] = json!("auto");
+                        }
+                        apply_generation_settings(&mut payload, self.temperature, self.max_tokens);
+                        payload
+                    };
+                    let request = inference_request(&self.client, &chat_url, &api_key, anthropic)
+                        .json(&payload);
+                    match request.send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            self.activate_route(index);
+                            self.activate_key(index, key_index);
+                            self.update_rate_limits(resp.headers());
+                            response = Some(resp);
+                            active_anthropic = anthropic;
+                            break 'routes;
+                        }
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            // If the gateway returns 400/404 for an unsupported model ID on Pulse API,
+                            // automatically retry once with "auto" before failing over to other providers.
+                            if matches!(status, 400 | 404) && !anthropic && route.model != "auto" {
+                                let mut auto_payload = payload.clone();
+                                auto_payload["model"] = json!("auto");
+                                let auto_req =
+                                    inference_request(&self.client, &chat_url, &api_key, false)
+                                        .json(&auto_payload);
+                                if let Ok(auto_resp) = auto_req.send().await {
+                                    if auto_resp.status().is_success() {
+                                        self.activate_route(index);
+                                        self.activate_key(index, key_index);
+                                        self.update_rate_limits(auto_resp.headers());
+                                        response = Some(auto_resp);
+                                        active_anthropic = false;
+                                        break 'routes;
+                                    }
+                                }
+                            }
+                            if should_rotate_key(status) && key_offset + 1 < key_count {
+                                break;
+                            }
+                            if matches!(status, 502 | 503 | 504) && attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(500 * (attempt + 1)))
+                                    .await;
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(_) if attempt < 2 => {
+                            tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+                        }
+                        Err(_) => {
+                            connection_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if connection_failed {
+                    break;
+                }
             }
-            payload
-        };
-        let mut request = self.client.post(self.chat_url()).json(&payload);
-        request = if self.anthropic {
-            request
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", "2023-06-01")
-        } else {
-            request.bearer_auth(&self.api_key)
-        };
-        let resp = request
-            .send()
-            .await
-            .with_context(|| format!("connecting to {}", self.chat_url()))?;
-
-        self.update_rate_limits(resp.headers());
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            bail!(
-                "LLM API error {} — {}",
-                status.as_u16(),
-                truncate(&body, 600)
-            );
         }
+        let resp = response.ok_or_else(|| anyhow!("all configured inference routes failed"))?;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let anthropic_stream = self.anthropic;
+        let anthropic_stream = active_anthropic;
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
             let mut buf = String::new();
@@ -258,51 +475,99 @@ impl ApiClient {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> Result<(Message, Usage)> {
-        let payload = if self.anthropic {
-            anthropic_payload(&self.model, messages, tools, false)?
-        } else {
-            let mut payload = json!({
-                "model": self.model,
-                "messages": messages,
-                "stream": false,
-            });
-            if let Some(t) = tools {
-                if !t.is_empty() {
-                    payload["tools"] = serde_json::to_value(t)?;
-                    payload["tool_choice"] = json!("auto");
+        let mut response = None;
+        let mut active_anthropic = false;
+        'routes: for (index, route) in self.ordered_routes() {
+            let anthropic = route.provider_is_anthropic();
+            let chat_url = route.chat_url(anthropic);
+            let keys = self.ordered_keys(index, &route);
+            let key_count = keys.len();
+            let mut connection_failed = false;
+            for (key_offset, (key_index, api_key)) in keys.into_iter().enumerate() {
+                let payload = if anthropic {
+                    let mut payload =
+                        anthropic_payload(&route.model, messages, tools, false, self.max_tokens)?;
+                    if let Some(temperature) = self.temperature {
+                        payload["temperature"] = json!(temperature);
+                    }
+                    payload
+                } else {
+                    let mut payload = json!({
+                        "model": route.model,
+                        "messages": messages,
+                        "stream": false,
+                    });
+                    if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
+                        payload["tools"] = serde_json::to_value(tools)?;
+                        payload["tool_choice"] = json!("auto");
+                    }
+                    apply_generation_settings(&mut payload, self.temperature, self.max_tokens);
+                    payload
+                };
+                for attempt in 0..=2 {
+                    let request = inference_request(&self.client, &chat_url, &api_key, anthropic)
+                        .json(&payload);
+                    match request.send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            self.activate_route(index);
+                            self.activate_key(index, key_index);
+                            self.update_rate_limits(resp.headers());
+                            response = Some(resp);
+                            active_anthropic = anthropic;
+                            break 'routes;
+                        }
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            // If the gateway returns 400/404 for an unsupported model ID on Pulse API,
+                            // automatically retry once with "auto" before failing over to other providers.
+                            if matches!(status, 400 | 404) && !anthropic && route.model != "auto" {
+                                let mut auto_payload = payload.clone();
+                                auto_payload["model"] = json!("auto");
+                                let auto_req =
+                                    inference_request(&self.client, &chat_url, &api_key, false)
+                                        .json(&auto_payload);
+                                if let Ok(auto_resp) = auto_req.send().await {
+                                    if auto_resp.status().is_success() {
+                                        self.activate_route(index);
+                                        self.activate_key(index, key_index);
+                                        self.update_rate_limits(auto_resp.headers());
+                                        response = Some(auto_resp);
+                                        active_anthropic = false;
+                                        break 'routes;
+                                    }
+                                }
+                            }
+                            if should_rotate_key(status) && key_offset + 1 < key_count {
+                                break;
+                            }
+                            if matches!(status, 502 | 503 | 504) && attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(500 * (attempt + 1)))
+                                    .await;
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(_) if attempt < 2 => {
+                            tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+                        }
+                        Err(_) => {
+                            connection_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if connection_failed {
+                    break;
                 }
             }
-            payload
-        };
-
-        let mut request = self.client.post(self.chat_url()).json(&payload);
-        request = if self.anthropic {
-            request
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", "2023-06-01")
-        } else {
-            request.bearer_auth(&self.api_key)
-        };
-        let resp = request
-            .send()
-            .await
-            .with_context(|| format!("connecting to {}", self.chat_url()))?;
-
-        self.update_rate_limits(resp.headers());
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!(
-                "LLM API error {} — {}",
-                status.as_u16(),
-                truncate(&body, 600)
-            );
         }
+        let resp = response.ok_or_else(|| anyhow!("all configured inference routes failed"))?;
+        let body = resp.text().await.unwrap_or_default();
 
         let v: Value = serde_json::from_str(&body)
             .with_context(|| format!("malformed response: {}", truncate(&body, 400)))?;
 
-        if self.anthropic {
+        if active_anthropic {
             let message = anthropic_message(&v)?;
             let usage = anthropic_usage(v.get("usage").unwrap_or(&Value::Null));
             Ok((message, usage))
@@ -327,6 +592,47 @@ impl ApiClient {
         let (msg, _) = self.complete_chat(&msgs, None).await?;
         Ok(msg.content.unwrap_or_default())
     }
+}
+
+impl CandidateProvider {
+    fn provider_is_anthropic(&self) -> bool {
+        self.label.eq_ignore_ascii_case("anthropic") || self.base_url.contains("api.anthropic.com")
+    }
+
+    fn chat_url(&self, anthropic: bool) -> String {
+        let suffix = if anthropic {
+            "messages"
+        } else {
+            "chat/completions"
+        };
+        format!("{}/{suffix}", self.base_url.trim_end_matches('/'))
+    }
+}
+
+fn inference_request(
+    client: &Client,
+    url: &str,
+    api_key: &str,
+    anthropic: bool,
+) -> reqwest::RequestBuilder {
+    with_auth(client.post(url), anthropic, api_key)
+}
+
+fn apply_generation_settings(
+    payload: &mut Value,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+) {
+    if let Some(temperature) = temperature {
+        payload["temperature"] = json!(temperature);
+    }
+    if let Some(max_tokens) = max_tokens {
+        payload["max_tokens"] = json!(max_tokens);
+    }
+}
+
+fn should_rotate_key(status: u16) -> bool {
+    matches!(status, 401 | 403 | 429) || (500..600).contains(&status)
 }
 
 async fn wait_for_cancel(cancel: Arc<AtomicBool>) {
@@ -356,6 +662,7 @@ fn anthropic_payload(
     messages: &[Message],
     tools: Option<&[ToolDefinition]>,
     stream: bool,
+    max_tokens: Option<u32>,
 ) -> Result<Value> {
     let mut system = Vec::new();
     let mut converted = Vec::new();
@@ -410,7 +717,7 @@ fn anthropic_payload(
 
     let mut payload = json!({
         "model": model,
-        "max_tokens": 8192,
+        "max_tokens": max_tokens.unwrap_or(8192),
         "messages": converted,
         "stream": stream,
     });
@@ -623,6 +930,7 @@ fn handle_chunk(v: &Value, tx: &mpsc::UnboundedSender<StreamEvent>) {
 }
 
 /// Deserialise `GET /models` output into `id → owned_by` for `/model` listing.
+#[allow(dead_code)]
 pub async fn list_models(client: &ApiClient) -> Result<BTreeMap<String, String>> {
     let resp = with_auth(
         client.client.get(client.models_url()),
@@ -630,11 +938,15 @@ pub async fn list_models(client: &ApiClient) -> Result<BTreeMap<String, String>>
         &client.api_key,
     )
     .send()
-    .await?;
+    .await?
+    .error_for_status()?;
     let body: Value = resp.json().await?;
     let mut out = BTreeMap::new();
     if let Some(arr) = body.get("data").and_then(Value::as_array) {
         for m in arr {
+            if m.get("available").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
             if let Some(id) = m.get("id").and_then(Value::as_str) {
                 let owner = m
                     .get("owned_by")
@@ -651,6 +963,184 @@ pub async fn list_models(client: &ApiClient) -> Result<BTreeMap<String, String>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_config(base_url: String) -> AppConfig {
+        AppConfig {
+            api_key: String::new(),
+            base_url: base_url.clone(),
+            model: "test-model".to_string(),
+            primary_api_key: String::new(),
+            primary_base_url: base_url,
+            primary_model: "test-model".to_string(),
+            settings: crate::config::Settings::default(),
+            temperature: None,
+            max_tokens: None,
+            vibe: false,
+            project_root: PathBuf::from("."),
+            request_timeout: 5,
+            auto_fallback: true,
+            max_read_bytes: 1024,
+            price_in: 0.0,
+            price_out: 0.0,
+            theme: "Electric Cyan".to_string(),
+        }
+    }
+
+    #[test]
+    fn automatic_routes_always_start_with_the_primary_gateway() {
+        let primary = "http://127.0.0.1:31415/v1".to_string();
+        let backup = "http://127.0.0.1:11434/v1".to_string();
+        let mut client = ApiClient::new(&test_config(backup.clone())).unwrap();
+        client.configure_routes(vec![
+            CandidateProvider {
+                label: "auto (local)",
+                base_url: primary.clone(),
+                api_key: String::new(),
+                api_keys: Vec::new(),
+                model: "auto".to_string(),
+                display_label: None,
+                probe_timeout_ms: 800,
+            },
+            CandidateProvider {
+                label: "fallback-ip",
+                base_url: backup,
+                api_key: String::new(),
+                api_keys: Vec::new(),
+                model: "auto".to_string(),
+                display_label: None,
+                probe_timeout_ms: 800,
+            },
+        ]);
+        assert_eq!(client.active_route().unwrap().base_url, primary);
+    }
+
+    #[tokio::test]
+    async fn completion_fails_over_and_remembers_the_working_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}/v1", primary_listener.local_addr().unwrap());
+        drop(primary_listener);
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut client = ApiClient::new(&test_config(primary_url.clone())).unwrap();
+        client.configure_routes(vec![
+            CandidateProvider {
+                label: "auto (local)",
+                base_url: primary_url,
+                api_key: String::new(),
+                api_keys: Vec::new(),
+                model: "test-model".to_string(),
+                display_label: None,
+                probe_timeout_ms: 800,
+            },
+            CandidateProvider {
+                label: "fallback-ip",
+                base_url: backup_url.clone(),
+                api_key: String::new(),
+                api_keys: Vec::new(),
+                model: "test-model".to_string(),
+                display_label: None,
+                probe_timeout_ms: 800,
+            },
+        ]);
+        let (message, _) = client
+            .complete_chat(&[Message::user("hello")], None)
+            .await
+            .unwrap();
+        assert_eq!(message.content.as_deref(), Some("ok"));
+        assert_eq!(client.active_route().unwrap().base_url, backup_url);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completion_rotates_keys_within_a_provider_and_remembers_the_healthy_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut observed_keys = Vec::new();
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|length| length.parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        if let Some(key) = headers.lines().find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .starts_with("authorization: bearer ")
+                                .then(|| line["authorization: bearer ".len()..].to_string())
+                        }) {
+                            observed_keys.push(key);
+                        }
+                        break;
+                    }
+                }
+
+                let (status, body) = if attempt == 0 {
+                    ("429 Too Many Requests", r#"{"error":"quota"}"#)
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#,
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            observed_keys
+        });
+
+        let mut client = ApiClient::new(&test_config(base_url.clone())).unwrap();
+        client.configure_routes(vec![CandidateProvider {
+            label: "OpenAI",
+            base_url,
+            api_key: "key-one".to_string(),
+            api_keys: vec!["key-one".to_string(), "key-two".to_string()],
+            model: "test-model".to_string(),
+            display_label: Some("Test provider".to_string()),
+            probe_timeout_ms: 800,
+        }]);
+        let (message, _) = client
+            .complete_chat(&[Message::user("hello")], None)
+            .await
+            .unwrap();
+        assert_eq!(message.content.as_deref(), Some("ok"));
+        assert_eq!(server.await.unwrap(), ["key-one", "key-two"]);
+        assert_eq!(client.preferred_key_index(0, 2), 1);
+    }
 
     #[test]
     fn anthropic_payload_translates_system_tools_and_tool_results() {
@@ -674,7 +1164,7 @@ mod tests {
             "Read a file",
             json!({"type":"object","properties":{"path":{"type":"string"}}}),
         )];
-        let payload = anthropic_payload("claude-sonnet-4-5", &messages, Some(&tools), true)
+        let payload = anthropic_payload("claude-sonnet-4-5", &messages, Some(&tools), true, None)
             .expect("payload should be valid");
 
         assert_eq!(payload["system"], "Follow the project rules.");
@@ -709,5 +1199,66 @@ mod tests {
                 total_tokens: 33,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn unsupported_model_retries_with_auto_on_pulse_api() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requested_models = Vec::new();
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let body = String::from_utf8_lossy(&request[pos + 4..]);
+                        if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                            if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+                                requested_models.push(m.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                let (status, body) = if attempt == 0 {
+                    ("400 Bad Request", r#"{"error":"unsupported model"}"#)
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":"auto-success"}}]}"#,
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requested_models
+        });
+
+        let mut client = ApiClient::new(&test_config(base_url.clone())).unwrap();
+        client.configure_routes(vec![CandidateProvider {
+            label: crate::config::PULSE_API_LABEL,
+            base_url,
+            api_key: "test-key".to_string(),
+            api_keys: vec!["test-key".to_string()],
+            model: "non-existent-model".to_string(),
+            display_label: None,
+            probe_timeout_ms: 800,
+        }]);
+        let (message, _) = client
+            .complete_chat(&[Message::user("hello")], None)
+            .await
+            .unwrap();
+        assert_eq!(message.content.as_deref(), Some("auto-success"));
+        assert_eq!(server.await.unwrap(), ["non-existent-model", "auto"]);
     }
 }

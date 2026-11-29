@@ -20,6 +20,7 @@ mod session;
 mod skills;
 mod tools;
 mod ui;
+mod updater;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -53,7 +54,7 @@ struct Cli {
     #[arg(short = 'k', long, value_name = "KEY")]
     api_key: Option<String>,
 
-    /// OpenAI-compatible base URL, e.g. `http://127.0.0.1:31415/v1`.
+    /// OpenAI-compatible base URL, e.g. `https://api-u5i6.onrender.com/v1`.
     #[arg(short = 'u', long, value_name = "URL")]
     base_url: Option<String>,
 
@@ -104,6 +105,21 @@ struct Cli {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    updater::cleanup_previous_binary();
+    let early_args = std::env::args().skip(1).collect::<Vec<_>>();
+    if early_args.len() == 1 {
+        match early_args[0].as_str() {
+            "version" | "-v" | "--version" => {
+                print_version_card().await?;
+                return Ok(());
+            }
+            "update" | "-upd" | "--update" => {
+                updater::update().await?;
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let cli = Cli::parse();
     anyhow::ensure!(
         !(cli.continue_session && cli.resume.is_some()),
@@ -119,10 +135,11 @@ async fn main() -> Result<()> {
 
     // 0. Load `.env` (project dir, then ~/.config/pulse/.env) before anything
     //    reads the environment.
-    config::load_env(cli.cwd.as_deref());
+    config::load_env(cli.cwd.as_deref())?;
 
-    // Explicit flags pin a single endpoint, so auto-failover is bypassed.
-    let manual = cli.api_key.is_some() || cli.base_url.is_some() || cli.model.is_some();
+    // An explicitly supplied base URL pins the route. API-key/model overrides
+    // still use the configured automatic endpoint chain.
+    let manual = cli.base_url.is_some();
 
     // 1. Resolve configuration (flags → .pulse/config.json → ~/.config → env).
     let mut cfg = config::AppConfig::load(
@@ -132,6 +149,11 @@ async fn main() -> Result<()> {
         cli.vibe || cli.yes,
         cli.cwd,
     )?;
+    let automatic_routes = if manual {
+        Vec::new()
+    } else {
+        cfg.provider_candidates()?
+    };
 
     // 2. Apply the palette before anything is printed.
     let theme = cli.theme.as_deref().unwrap_or(cfg.theme.as_str());
@@ -144,10 +166,13 @@ async fn main() -> Result<()> {
     }
 
     // 3. Health-check the provider chain and adopt the first reachable provider.
-    let status = select_provider(&mut cfg, manual, quiet_mode).await;
+    let status = select_provider(&mut cfg, manual, quiet_mode).await?;
 
     // 4. Build the router client against the selected endpoint.
-    let client = api::ApiClient::new(&cfg)?;
+    let mut client = api::ApiClient::new(&cfg)?;
+    if !manual && cfg.auto_fallback {
+        client.configure_routes(automatic_routes);
+    }
 
     // 5. Cooperative cancellation: Ctrl+C aborts the in-flight turn instead of
     //    killing the process, so the REPL survives.
@@ -156,6 +181,17 @@ async fn main() -> Result<()> {
 
     let mut agent = agent::Agent::new(cfg, client, cancel, cli.dry_run)?;
     agent.set_print_mode(quiet_mode);
+    match agent.cfg.settings.default_mode.as_str() {
+        "plan" => {
+            agent.set_execution_mode("plan");
+        }
+        "yolo" => {
+            agent.set_execution_mode("yolo");
+        }
+        _ => {
+            agent.set_execution_mode("edit");
+        }
+    }
 
     if let Some(mode) = cli.permission.as_deref() {
         match Permission::from_name(mode) {
@@ -167,6 +203,10 @@ async fn main() -> Result<()> {
     }
     if cli.yes {
         agent.set_permission(Permission::FullVibe);
+    }
+
+    if agent.cfg.settings.auto_check_updates && !quiet_mode {
+        updater::spawn_background_check();
     }
 
     if let Some(requested) = cli.resume.as_deref() {
@@ -188,10 +228,91 @@ async fn main() -> Result<()> {
 
     if !quiet_mode {
         let project_context = !agent::personas::read_pulse_context(agent.root()).is_empty();
-        ui::print_banner(&agent.cfg, &status, project_context);
+        if agent.cfg.settings.banner_style != "none" {
+            ui::print_banner_with_style(
+                &agent.cfg,
+                &status,
+                project_context,
+                &agent.cfg.settings.banner_style,
+            );
+        }
         if let Some((name, friendliness)) = agent.startup_greeting()? {
             ui::print_personalized_greeting(&name, &friendliness);
         }
+    }
+
+    async fn print_version_card() -> Result<()> {
+        config::load_env(None)?;
+        let cfg = config::AppConfig::load(None, None, None, false, None)?;
+        let active = if cfg.auto_fallback {
+            api::provider::resolve(cfg.provider_candidates()?).await
+        } else {
+            api::provider::resolve(vec![cfg.configured_candidate()]).await
+        };
+        let active_route = active
+            .map(|active| {
+                if active.provider.label == config::LOCAL_GATEWAY_LABEL {
+                    active.provider.model
+                } else {
+                    let provider = active
+                        .provider
+                        .display_label
+                        .unwrap_or_else(|| active.provider.label.to_string());
+                    format!("{provider} ({})", active.provider.model)
+                }
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "{} ({})",
+                    if cfg.auto_fallback {
+                        "auto failover"
+                    } else {
+                        "direct"
+                    },
+                    cfg.model
+                )
+            });
+        let route = format!(
+            "{} · {active_route}",
+            if cfg.auto_fallback {
+                "Auto Failover"
+            } else {
+                "Direct"
+            }
+        );
+
+        let line_version = format!("Pulse CLI v{}", env!("CARGO_PKG_VERSION"));
+        let line_architect = "Architect: Virat Kumar".to_string();
+        let line_platform = format!("Platform: {}", platform_name());
+        let line_routing = format!("Active Routing: {route}");
+
+        let content_width = [
+            line_version.len(),
+            line_architect.len(),
+            line_platform.len(),
+            line_routing.len(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(37);
+
+        let border = "─".repeat(content_width + 2);
+        println!("┌{border}┐");
+        println!("│ {:<content_width$} │", line_version);
+        println!("│ {:<content_width$} │", line_architect);
+        println!("│ {:<content_width$} │", line_platform);
+        println!("│ {:<content_width$} │", line_routing);
+        println!("└{border}┘");
+        Ok(())
+    }
+
+    fn platform_name() -> String {
+        let os = match std::env::consts::OS {
+            "macos" => "macos",
+            "windows" => "windows",
+            other => other,
+        };
+        format!("{os}-{}", std::env::consts::ARCH)
     }
 
     // 5a. One-shot / print mode.
@@ -269,23 +390,28 @@ async fn select_provider(
     cfg: &mut config::AppConfig,
     manual: bool,
     quiet: bool,
-) -> config::ProviderStatus {
+) -> Result<config::ProviderStatus> {
     let active = if manual || !cfg.auto_fallback {
         api::provider::resolve(vec![cfg.configured_candidate()]).await
     } else {
-        api::provider::resolve(cfg.provider_candidates()).await
+        api::provider::resolve(cfg.provider_candidates()?).await
     };
 
     match active {
         Some(active) => {
             cfg.apply_provider(&active.provider);
-            config::ProviderStatus {
+            Ok(config::ProviderStatus {
+                provider: active
+                    .provider
+                    .display_label
+                    .clone()
+                    .unwrap_or_else(|| active.provider.label.to_string()),
                 model: active.provider.model.clone(),
                 base_url: cfg.base_url.clone(),
                 detail: active.probe.detail.clone(),
                 latency_ms: active.probe.latency.as_millis(),
                 fallback_note: active.fallback_note(),
-            }
+            })
         }
         None => {
             if !manual && cfg.auto_fallback && !quiet {
@@ -294,13 +420,18 @@ async fn select_provider(
                 );
             }
 
-            config::ProviderStatus {
+            Ok(config::ProviderStatus {
+                provider: if manual {
+                    config::label_for_url(&cfg.base_url).to_string()
+                } else {
+                    "offline".to_string()
+                },
                 model: cfg.model.clone(),
                 base_url: cfg.base_url.clone(),
                 detail: "offline".to_string(),
                 latency_ms: 0,
                 fallback_note: None,
-            }
+            })
         }
     }
 }
@@ -368,6 +499,27 @@ impl ConditionalEventHandler for ModeCycleHandler {
     }
 }
 
+struct DiffToggleHandler {
+    requested: Arc<AtomicBool>,
+    pending_line: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl ConditionalEventHandler for DiffToggleHandler {
+    fn handle(
+        &self,
+        _event: &Event,
+        _repeat: usize,
+        _positive: bool,
+        context: &EventContext,
+    ) -> Option<Cmd> {
+        self.requested.store(true, Ordering::SeqCst);
+        if let Ok(mut line) = self.pending_line.lock() {
+            *line = Some(context.line().to_string());
+        }
+        Some(Cmd::Interrupt)
+    }
+}
+
 struct TurnKeyListener {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -408,6 +560,9 @@ impl TurnKeyListener {
                 let Ok(crossterm::event::Event::Key(key)) = crossterm::event::read() else {
                     continue;
                 };
+                if key.kind != crossterm::event::KeyEventKind::Press {
+                    continue;
+                }
                 let interrupted = key.code == crossterm::event::KeyCode::Esc
                     || (key.code == crossterm::event::KeyCode::Char('c')
                         && key
@@ -450,11 +605,19 @@ async fn repl(agent: &mut agent::Agent) -> Result<()> {
     let mut editor = DefaultEditor::new()
         .map_err(|e| anyhow::anyhow!("failed to initialise the line editor: {e}"))?;
     let cycle_requested = Arc::new(AtomicBool::new(false));
+    let diff_requested = Arc::new(AtomicBool::new(false));
     let pending_line = Arc::new(std::sync::Mutex::new(None));
     editor.bind_sequence(
         KeyEvent::new('\t', Modifiers::SHIFT),
         EventHandler::Conditional(Box::new(ModeCycleHandler {
             requested: Arc::clone(&cycle_requested),
+            pending_line: Arc::clone(&pending_line),
+        })),
+    );
+    editor.bind_sequence(
+        KeyEvent::new('o', Modifiers::CTRL),
+        EventHandler::Conditional(Box::new(DiffToggleHandler {
+            requested: Arc::clone(&diff_requested),
             pending_line: Arc::clone(&pending_line),
         })),
     );
@@ -477,6 +640,12 @@ async fn repl(agent: &mut agent::Agent) -> Result<()> {
             }
         }
 
+        // Render pending question in an Electric Cyan callout card directly above prompt
+        if let Some(ref q) = agent.pending_question.take() {
+            print!("{}", ui::render_question_card(q));
+            std::io::stdout().flush()?;
+        }
+
         let prompt = ui::prompt_string(&agent.cfg);
 
         let initial = pending_line.lock().ok().and_then(|mut line| line.take());
@@ -489,6 +658,16 @@ async fn repl(agent: &mut agent::Agent) -> Result<()> {
         std::io::stdout().flush()?;
         match readline_result {
             Ok(line) => {
+                if diff_requested.swap(false, Ordering::SeqCst) {
+                    if let Some((path, diff)) = ui::diff::get_last_diff() {
+                        println!();
+                        println!("{}", ui::accent_bold(&format!("Recent Edit: {path}")));
+                        println!("{diff}");
+                    } else {
+                        ui::info("No recent file diff to display.");
+                    }
+                    continue;
+                }
                 if cycle_requested.swap(false, Ordering::SeqCst) {
                     let next = next_execution_mode(agent.execution_mode_label());
                     agent.set_execution_mode(next);
@@ -539,6 +718,21 @@ async fn repl(agent: &mut agent::Agent) -> Result<()> {
                 }
             }
             Err(ReadlineError::Interrupted) => {
+                if diff_requested.swap(false, Ordering::SeqCst) {
+                    if let Ok(mut line) = pending_line.lock() {
+                        if line.is_none() {
+                            *line = Some(String::new());
+                        }
+                    }
+                    if let Some((path, diff)) = ui::diff::get_last_diff() {
+                        println!();
+                        println!("{}", ui::accent_bold(&format!("Recent Edit: {path}")));
+                        println!("{diff}");
+                    } else {
+                        ui::info("No recent file diff to display.");
+                    }
+                    continue;
+                }
                 if cycle_requested.swap(false, Ordering::SeqCst) {
                     if let Ok(mut line) = pending_line.lock() {
                         if line.is_none() {
@@ -573,10 +767,12 @@ async fn repl(agent: &mut agent::Agent) -> Result<()> {
 }
 
 fn next_execution_mode(current: &str) -> &'static str {
-    match current {
-        "[PLAN]" => "edit",
-        "[EDIT]" => "yolo",
-        _ => "plan",
+    if current.contains("PLAN") {
+        "edit"
+    } else if current.contains("EDIT") {
+        "yolo"
+    } else {
+        "plan"
     }
 }
 

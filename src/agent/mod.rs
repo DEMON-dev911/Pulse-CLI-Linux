@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::future::join_all;
 use serde_json::Value;
-use similar::{ChangeTag, TextDiff};
 
 use crate::api::{
     estimate_tokens, parse_tool_arguments, truncate, ApiClient, FunctionCall, Message, StreamEvent,
@@ -136,6 +135,8 @@ pub struct Agent {
     pub active_profile: Option<String>,
     /// Suppress interactive decoration and stream only the final response.
     pub print_mode: bool,
+    /// Pending clarifying question to render above the prompt.
+    pub pending_question: Option<String>,
     cancel: Arc<AtomicBool>,
     started: Instant,
     session_opening_recorded: bool,
@@ -155,7 +156,7 @@ impl Agent {
             if cfg.vibe {
                 Permission::FullVibe
             } else {
-                Permission::Strict
+                Permission::Balanced
             },
             DEFAULT_TOOL_TIMEOUT,
         );
@@ -204,6 +205,7 @@ impl Agent {
             memory_context,
             active_profile: None,
             print_mode: false,
+            pending_question: None,
             cancel,
             started: Instant::now(),
             session_opening_recorded: false,
@@ -287,9 +289,29 @@ impl Agent {
         )
     }
 
+    fn active_model_display(&self) -> String {
+        self.api
+            .active_route()
+            .map(|route| {
+                if route.label == crate::config::LOCAL_GATEWAY_LABEL {
+                    route.model
+                } else {
+                    format!(
+                        "{} ({})",
+                        route
+                            .display_label
+                            .unwrap_or_else(|| route.label.to_string()),
+                        route.model
+                    )
+                }
+            })
+            .unwrap_or_else(|| self.cfg.model.clone())
+    }
+
     pub fn print_usage_dashboard(&self) {
+        let model = self.active_model_display();
         ui::print_usage_dashboard(
-            &self.cfg.model,
+            &model,
             self.active_profile.as_deref(),
             self.stats.turns,
             self.stats.prompt_tokens,
@@ -425,29 +447,43 @@ impl Agent {
     pub fn set_model(&mut self, model: impl Into<String>) {
         let model = model.into();
         self.cfg.model = model.clone();
-        self.api.model = model;
+        self.cfg.primary_model = model.clone();
+        self.api.update_model(model);
         self.active_profile = None;
         self.refresh_prompt();
     }
 
-    pub fn apply_model_profile(&mut self, profile: &ModelProfile) {
+    pub fn apply_model_profile(&mut self, profile: &ModelProfile) -> Result<()> {
+        let route = self.cfg.provider_candidate_for_profile(profile)?;
         self.cfg.api_key = profile.api_key.clone();
         self.cfg.base_url = profile.base_url.trim_end_matches('/').to_string();
         self.cfg.model = profile.model.clone();
-        self.api.api_key = profile.api_key.clone();
-        self.api.base_url = profile.base_url.trim_end_matches('/').to_string();
-        self.api.model = profile.model.clone();
-        self.api.set_provider(&profile.provider);
+        self.cfg.auto_fallback = false;
+        self.api.set_single_route(route);
         self.api.clear_rate_limits();
         self.active_profile = Some(profile.label.clone());
         self.refresh_prompt();
+        Ok(())
     }
 
     /// Point the client at a new gateway (`/config`).
     pub fn set_base_url(&mut self, base_url: impl Into<String>) {
         let base_url = base_url.into();
         self.cfg.base_url = base_url.clone();
-        self.api.base_url = base_url.trim_end_matches('/').to_string();
+        self.cfg.primary_base_url = base_url.clone();
+        self.cfg.auto_fallback = false;
+        self.api.set_single_route(crate::config::CandidateProvider {
+            label: crate::config::label_for_url(&base_url),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key: self.cfg.api_key.clone(),
+            api_keys: (!self.cfg.api_key.is_empty())
+                .then_some(self.cfg.api_key.clone())
+                .into_iter()
+                .collect(),
+            model: self.cfg.model.clone(),
+            display_label: None,
+            probe_timeout_ms: 800,
+        });
     }
 
     /// Update the file-read ceiling (`/config`).
@@ -481,7 +517,7 @@ impl Agent {
             "edit" | "editing" => {
                 self.plan_mode = false;
                 self.ctx.planning_mode = false;
-                self.ctx.set_mode(Permission::Strict);
+                self.ctx.set_mode(Permission::Balanced);
             }
             "yolo" | "auto" => {
                 self.plan_mode = false;
@@ -499,7 +535,7 @@ impl Agent {
         if self.ctx.planning_mode {
             "[PLAN]"
         } else if self.ctx.auto_accept() {
-            "[YOLO / AUTO]"
+            "[AUTO]"
         } else {
             "[EDIT]"
         }
@@ -612,6 +648,8 @@ impl Agent {
         if !self.ctx.cancel_listener_active.load(Ordering::SeqCst) {
             self.cancel.store(false, Ordering::SeqCst);
         }
+        self.ctx.diffs_shown_this_turn = 0;
+        self.pending_question = None;
         let message_start = self.conv.len();
         let is_session_opening = !self.session_opening_recorded;
         self.session_opening_recorded = true;
@@ -622,8 +660,6 @@ impl Agent {
         let mut turn_usage = Usage::default();
         let mut iterations = 0usize;
         let mut workflow_steps = Vec::new();
-        let mut snapshot_cursor = self.ctx.snapshots.len();
-        let mut turn_file_baselines: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
 
         loop {
             if self.is_cancelled() {
@@ -674,6 +710,7 @@ impl Agent {
                 .as_deref()
                 .map(|c| !c.trim().is_empty())
                 .unwrap_or(false);
+            let assistant_text = assistant.content.clone();
             self.conv.push(assistant);
 
             if calls.is_empty() {
@@ -681,6 +718,9 @@ impl Agent {
                     ui::warn(
                         "The model returned an empty response. Try rephrasing, or check the router.",
                     );
+                }
+                if let Some(ref text) = assistant_text {
+                    self.pending_question = extract_clarifying_question(text);
                 }
                 break;
             }
@@ -701,18 +741,6 @@ impl Agent {
                     workflow_steps.push(call.function.name.clone());
                     self.record_artifact(&call.function.name, &args);
                     let outcome = self.execute_tool(&call.function.name, args).await;
-                    if outcome.ok && !self.ctx.dry_run {
-                        for snapshot in &self.ctx.snapshots[snapshot_cursor..] {
-                            let (path, previous) = match snapshot {
-                                Snapshot::Created(path) => (path, None),
-                                Snapshot::Modified { path, previous } => {
-                                    (path, Some(previous.clone()))
-                                }
-                            };
-                            turn_file_baselines.entry(path.clone()).or_insert(previous);
-                        }
-                    }
-                    snapshot_cursor = self.ctx.snapshots.len();
                     if !self.print_mode && !is_memory_tool(&call.function.name) {
                         ui::emit_tool_footer(outcome.ok, &outcome.summary);
                     }
@@ -740,15 +768,6 @@ impl Agent {
             ui::info("[Interrupted by user (Esc)]");
         }
         if !self.print_mode {
-            if !workflow_steps.is_empty() {
-                let (files, insertions) = summarize_turn_files(self.root(), turn_file_baselines)?;
-                ui::print_task_complete(
-                    input.lines().next().unwrap_or(input),
-                    &files,
-                    insertions,
-                    turn_started.elapsed(),
-                );
-            }
             println!();
             ui::print_turn_footer(
                 turn_started.elapsed(),
@@ -760,6 +779,7 @@ impl Agent {
                     self.cfg.price_in,
                     self.cfg.price_out,
                 ),
+                &self.active_model_display(),
             );
             println!();
         }
@@ -779,31 +799,38 @@ impl Agent {
     /// threads keeps the single-threaded runtime free and lets the reads
     /// overlap instead of serialising.
     async fn run_reads_concurrently(&mut self, calls: Vec<ToolCall>) -> Result<()> {
+        let spinner = if self.print_mode {
+            indicatif::ProgressBar::hidden()
+        } else {
+            let msg = if calls.len() == 1 {
+                let args = parse_tool_arguments(&calls[0].function.arguments);
+                ui::tool_status(&calls[0].function.name, &args)
+            } else {
+                format!("Reading {} files concurrently...", calls.len())
+            };
+            ui::spinner(&msg)
+        };
+
         let mut jobs = Vec::with_capacity(calls.len());
         for call in &calls {
             let args = parse_tool_arguments(&call.function.arguments);
             let name = call.function.name.clone();
             let mut ctx = self.ctx.read_view();
-            let spinner = if self.print_mode {
-                indicatif::ProgressBar::hidden()
-            } else {
-                ui::spinner(&ui::tool_status(&name, &args))
-            };
             let job = tokio::task::spawn_blocking(move || {
                 tools::dispatch_read(&name, args, &mut ctx)
                     .unwrap_or_else(|| ToolOutcome::failure("failed", "tool is not read-only"))
             });
-            jobs.push((job, spinner));
+            jobs.push(job);
         }
 
-        let outcomes = join_all(jobs.into_iter().map(|(job, spinner)| async move {
-            let outcome = job.await.unwrap_or_else(|e| {
+        let outcomes = join_all(jobs.into_iter().map(|job| async move {
+            job.await.unwrap_or_else(|e| {
                 ToolOutcome::failure("failed", format!("tool task panicked: {e}"))
-            });
-            spinner.finish_and_clear();
-            outcome
+            })
         }))
         .await;
+        spinner.finish_and_clear();
+
         for (call, outcome) in calls.iter().zip(outcomes) {
             if !self.print_mode {
                 ui::emit_tool_footer(outcome.ok, &outcome.summary);
@@ -886,7 +913,13 @@ impl Agent {
                     } else {
                         ui::spinner("Thinking...")
                     };
-                    tokio::time::sleep(retry_backoff(attempt)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(retry_backoff(attempt)) => {}
+                        _ = wait_for_cancel(Arc::clone(&self.cancel)) => {
+                            spinner.finish_and_clear();
+                            return Err(anyhow!("request interrupted"));
+                        }
+                    }
                     spinner.finish_and_clear();
                 }
             }
@@ -955,6 +988,9 @@ impl Agent {
             let Some(event) = event else { break };
             match event {
                 StreamEvent::Content(delta) => {
+                    if !self.print_mode && self.cfg.settings.stream_speed == "smooth" {
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                    }
                     if !self.print_mode && !renderer.started() {
                         ticker_stop.store(true, Ordering::Relaxed);
                         if let Some(ticker) = &ticker {
@@ -973,6 +1009,16 @@ impl Agent {
                     name,
                     arguments,
                 } => {
+                    if !self.print_mode {
+                        renderer.suppress_code_blocks(true);
+                    }
+                    if !self.print_mode && !renderer.started() {
+                        ticker_stop.store(true, Ordering::Relaxed);
+                        if let Some(ticker) = &ticker {
+                            ticker.abort();
+                        }
+                        spinner.finish_and_clear();
+                    }
                     if pending.len() <= index {
                         pending.resize_with(index + 1, PendingCall::default);
                     }
@@ -1216,44 +1262,6 @@ impl Agent {
     }
 }
 
-fn summarize_turn_files(
-    root: &Path,
-    baselines: BTreeMap<PathBuf, Option<Vec<u8>>>,
-) -> Result<(Vec<ui::TaskFileSummary>, usize)> {
-    let mut files = Vec::with_capacity(baselines.len());
-    let mut insertions = 0usize;
-    for (path, previous) in baselines {
-        let current = match std::fs::read(&path) {
-            Ok(contents) => Some(contents),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to summarize changed file `{}`", path.display())
-                });
-            }
-        };
-        if current == previous {
-            continue;
-        }
-        let old_text = String::from_utf8_lossy(previous.as_deref().unwrap_or_default());
-        let new_text = String::from_utf8_lossy(current.as_deref().unwrap_or_default());
-        insertions += TextDiff::from_lines(&old_text, &new_text)
-            .iter_all_changes()
-            .filter(|change| change.tag() == ChangeTag::Insert)
-            .count();
-        let summary = match (previous.is_none(), current.is_none()) {
-            (true, false) => "new file",
-            (false, true) => "file removed",
-            _ => "file updated",
-        };
-        files.push(ui::TaskFileSummary {
-            path: ui::rel_path(root, &path),
-            summary: summary.to_string(),
-        });
-    }
-    Ok((files, insertions))
-}
-
 /// Keep a session file name free of path separators.
 ///
 /// Runs of unsafe characters collapse to a single `-` so that inputs such as
@@ -1359,9 +1367,47 @@ fn read_mcp_configs(path: &Path, configs: &mut BTreeMap<String, McpServerConfig>
     Ok(())
 }
 
+/// Extract clarifying questions from the end of an assistant message.
+pub fn extract_clarifying_question(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let paragraphs: Vec<&str> = trimmed
+        .split("\n\n")
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if let Some(last) = paragraphs.last() {
+        if last.ends_with('?') || last.lines().any(|l| l.trim().ends_with('?')) {
+            let q_lines: Vec<&str> = last
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !q_lines.is_empty() && q_lines.len() <= 6 {
+                return Some(q_lines.join("\n"));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_clarifying_question_properly() {
+        let text = "I checked the repo.\n\nWhich database would you like to configure?";
+        assert_eq!(
+            extract_clarifying_question(text),
+            Some("Which database would you like to configure?".to_string())
+        );
+
+        let no_q = "All files updated successfully.";
+        assert_eq!(extract_clarifying_question(no_q), None);
+    }
 
     #[test]
     fn session_names_are_sanitised() {
@@ -1374,33 +1420,5 @@ mod tests {
     fn request_retry_backoff_is_exponential() {
         assert_eq!(retry_backoff(1), Duration::from_millis(400));
         assert_eq!(retry_backoff(2), Duration::from_millis(800));
-    }
-
-    #[test]
-    fn turn_file_summary_counts_insertions_and_labels_modified_files() {
-        let root = std::env::temp_dir().join(format!(
-            "pulse-summary-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("example.rs");
-        std::fs::write(&path, "fn main() {}\nlet added = true;\n").unwrap();
-        let mut baselines = BTreeMap::new();
-        baselines.insert(path.clone(), Some(b"fn main() {}\n".to_vec()));
-
-        let (files, insertions) = summarize_turn_files(&root, baselines).unwrap();
-        assert_eq!(insertions, 1);
-        assert_eq!(
-            files,
-            [ui::TaskFileSummary {
-                path: "example.rs".to_string(),
-                summary: "file updated".to_string()
-            }]
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

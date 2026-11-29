@@ -1,15 +1,14 @@
-# Maintainer: Pulse contributors
+# Maintainer: Virat Kumar <nayaksona0426@gmail.com>
 pkgname=pulse-bin
-pkgver=0.2.0
+pkgver=5.0.0
 pkgrel=1
-pkgdesc='Autonomous terminal coding agent'
+pkgdesc='Pulse — an ultra-fast, autonomous terminal coding agent and vibe-coding CLI'
 arch=('x86_64')
-url='https://github.com/DEMON-dev911/Pulse-CLI-Source'
+url='https://github.com/DEMON-dev911/Pulse-CLI'
 license=('MIT')
 provides=('pulse')
 conflicts=('pulse')
-source=("pulse-linux-x86_64.tar.gz::https://github.com/DEMON-dev911/Pulse-CLI-Source/releases/download/v${pkgver}/pulse-linux-x86_64.tar.gz")
-# Replace SKIP with the release archive's SHA-256 checksum before publishing.
+source=("pulse-linux-x86_64.tar.gz::https://github.com/DEMON-dev911/Pulse-CLI/releases/download/v${pkgver}/pulse-linux-x86_64.tar.gz")
 sha256sums=('SKIP')
 
 package() {

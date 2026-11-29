@@ -11,6 +11,7 @@
 pub mod client;
 pub mod provider;
 
+#[allow(unused_imports)]
 pub use client::{list_models, ApiClient};
 
 use serde::{Deserialize, Serialize};
