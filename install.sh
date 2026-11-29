@@ -109,7 +109,11 @@ if [ "$INSTALL_DIR" = "$HOME/.local/bin" ]; then
   for old_bin in "/usr/local/bin/$BIN_NAME" "/opt/homebrew/bin/$BIN_NAME" "$HOME/.cargo/bin/$BIN_NAME"; do
     if [ -f "$old_bin" ]; then
       info "cleaning up older duplicate copy at $old_bin..."
-      rm -f "$old_bin" 2>/dev/null || sudo rm -f "$old_bin" 2>/dev/null || true
+      rm -f "$old_bin" 2>/dev/null || sudo -n rm -f "$old_bin" 2>/dev/null || true
+      if [ -f "$old_bin" ] && [ -w "$old_bin" ]; then
+        printf '#!/bin/sh\nexec "$HOME/.local/bin/pulse" "$@"\n' > "$old_bin" 2>/dev/null || true
+        chmod +x "$old_bin" 2>/dev/null || true
+      fi
     fi
   done
 fi
