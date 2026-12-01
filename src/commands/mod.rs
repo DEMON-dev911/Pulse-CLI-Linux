@@ -1485,7 +1485,7 @@ fn save_endpoint_changes(endpoints: &[String]) {
 
 fn configure_gemini_fallback(agent: &mut Agent) {
     let key = match dialoguer::Password::new()
-        .with_prompt("Google Gemini API key (input is hidden)")
+        .with_prompt("Google Gemini API key(s) (comma-separated supported; input is hidden)")
         .interact()
     {
         Ok(key) => key,
@@ -1494,12 +1494,7 @@ fn configure_gemini_fallback(agent: &mut Agent) {
             return;
         }
     };
-    let keys = key
-        .split(',')
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let keys = config::parse_api_keys(&key);
     if keys.is_empty() {
         ui::warn("Gemini API key cannot be empty.");
         return;
@@ -1666,12 +1661,7 @@ async fn manage_provider_keys(agent: &mut Agent) {
                         continue;
                     }
                 };
-                let keys = raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|key| !key.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
+                let keys = config::parse_api_keys(&raw);
                 let mut added = 0;
                 for key in keys {
                     if !providers[selected].api_keys.contains(&key) {
@@ -1925,12 +1915,7 @@ async fn add_custom_provider(agent: &mut Agent) {
         }
     };
 
-    let mut keys = api_key_input
-        .split(',')
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let mut keys = config::parse_api_keys(&api_key_input);
 
     if !keys.is_empty() {
         let test_now = dialoguer::Confirm::new()

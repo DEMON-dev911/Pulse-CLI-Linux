@@ -1,6 +1,6 @@
 [package]
 name = "pulse"
-version = "5.0.1"
+version = "5.0.2"
 edition = "2021"
 description = "Pulse — an ultra-fast, autonomous terminal coding agent and vibe-coding CLI"
 license = "MIT"

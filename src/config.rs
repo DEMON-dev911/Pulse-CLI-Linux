@@ -23,13 +23,14 @@
 
 use std::env;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 /// Built-in unified API key for Pulse API (Priority #1).
-pub const DEFAULT_API_KEY: &str = "freellmapi-0f1569e0fdddf99dbfa850a9c22521da28b1357022f2d6c4";
+pub const DEFAULT_API_KEY: &str = "freellmapi-2eab7cfc111f941d25c038f6d31098e50a9192965a9ecdb0";
 /// Built-in primary base URL for Pulse API (Priority #1).
 pub const DEFAULT_BASE_URL: &str = "https://api-u5i6.onrender.com/v1";
 /// `auto` lets the router perform dynamic failover model selection.
@@ -218,17 +219,26 @@ pub fn load_settings() -> Result<Settings> {
     serde_json::from_str(&raw).with_context(|| format!("parsing settings from {}", path.display()))
 }
 
-pub fn save_settings(settings: &Settings) -> Result<()> {
-    let path = settings_path()?;
-    let parent = path.parent().context("settings path has no parent")?;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(target: &Path) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    target.with_file_name(format!(".{name}.tmp.{pid}.{seq}"))
+}
+
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("config path has no parent")?;
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let rendered = serde_json::to_vec_pretty(settings).context("serializing settings")?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = unique_temp_path(path);
     {
         use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .open(&tmp)
             .with_context(|| format!("writing {}", tmp.display()))?;
@@ -237,12 +247,23 @@ pub fn save_settings(settings: &Settings) -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        file.write_all(&rendered)?;
+        file.write_all(bytes)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
+}
+
+pub fn save_settings(settings: &Settings) -> Result<()> {
+    let path = settings_path()?;
+    let rendered = serde_json::to_vec_pretty(settings).context("serializing settings")?;
+    atomic_write_private(&path, &rendered)
 }
 
 fn endpoints_path() -> Result<PathBuf> {
@@ -284,30 +305,9 @@ pub fn fallback_endpoints() -> Result<Vec<String>> {
 /// Save the ordered backup gateway list with private file permissions.
 pub fn save_fallback_endpoints(endpoints: Vec<String>) -> Result<()> {
     let path = endpoints_path()?;
-    let parent = path.parent().context("endpoint pool path has no parent")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let rendered = serde_json::to_vec_pretty(&EndpointPool { endpoints })
         .context("serializing endpoint pool")?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&rendered)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    atomic_write_private(&path, &rendered)
 }
 
 /// Returns true if a key is an older, known outdated default key for Pulse API.
@@ -318,7 +318,21 @@ pub fn is_outdated_pulse_key(k: &str) -> bool {
             | "freellmapi-08198b29b7340107e7a644f8c652e5b4ca7ba736e640e7e6"
             | "freellmapi-acd3dd428874411e4675d680e0e98e977020ea37c32c0873"
             | "freellmapi-fb82da58a9c9cdb10a644a37cd7a02a795ba4b097892e210"
+            | "freellmapi-0f1569e0fdddf99dbfa850a9c22521da28b1357022f2d6c4"
     )
+}
+
+/// Parse a comma-separated list of API keys, trimming whitespace, skipping empty
+/// segments, and removing duplicates while preserving order.
+pub fn parse_api_keys(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for segment in raw.split(',') {
+        let trimmed = segment.trim();
+        if !trimmed.is_empty() && !keys.iter().any(|existing| existing == trimmed) {
+            keys.push(trimmed.to_string());
+        }
+    }
+    keys
 }
 
 fn is_legacy_pulse_url(url: &str) -> bool {
@@ -348,19 +362,44 @@ fn migrate_pulse_provider(provider: &mut ApiProvider) -> bool {
     if is_legacy_pulse_url(&provider.base_url) {
         provider.base_url = DEFAULT_BASE_URL.to_string();
         provider.api_keys = vec![DEFAULT_API_KEY.to_string()];
+        provider.custom_override = false;
         changed = true;
-    } else if provider.base_url.contains("gateway-k49i.onrender.com") {
+    } else if provider.base_url.contains("gateway-k49i.onrender.com")
+        || (provider.base_url.trim().trim_end_matches('/') == DEFAULT_BASE_URL
+            && provider.base_url != DEFAULT_BASE_URL)
+    {
         provider.base_url = DEFAULT_BASE_URL.to_string();
         changed = true;
     }
-    if !provider.custom_override && provider.base_url == DEFAULT_BASE_URL {
-        for key in &mut provider.api_keys {
-            if !key.trim().is_empty() && key.trim() != DEFAULT_API_KEY {
-                *key = DEFAULT_API_KEY.to_string();
+
+    let mut normalized_keys = Vec::new();
+    for existing in &provider.api_keys {
+        for segment in parse_api_keys(existing) {
+            let migrated = if is_outdated_pulse_key(&segment) {
                 changed = true;
+                DEFAULT_API_KEY.to_string()
+            } else {
+                segment
+            };
+            if !normalized_keys.contains(&migrated) {
+                normalized_keys.push(migrated);
             }
         }
     }
+    if normalized_keys != provider.api_keys {
+        provider.api_keys = normalized_keys;
+        changed = true;
+    }
+
+    if !provider.custom_override
+        && provider.base_url == DEFAULT_BASE_URL
+        && provider.api_keys.len() == 1
+        && provider.api_keys[0].trim() != DEFAULT_API_KEY
+    {
+        provider.api_keys[0] = DEFAULT_API_KEY.to_string();
+        changed = true;
+    }
+
     let key_count = provider.api_keys.len();
     deduplicate(&mut provider.api_keys);
     changed |= provider.api_keys.len() != key_count;
@@ -418,34 +457,8 @@ fn read_model_store() -> Result<(ModelStore, Vec<ModelProfile>)> {
 
 fn save_model_store(store: &ModelStore) -> Result<()> {
     let path = model_profiles_path()?;
-    let parent = path.parent().context("model profiles path has no parent")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let tmp = path.with_extension("json.tmp");
     let rendered = serde_json::to_vec_pretty(store).context("serializing model profiles")?;
-    {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&rendered)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    atomic_write_private(&path, &rendered)
 }
 
 /// Read provider configurations, migrating legacy single-key profile entries
@@ -520,10 +533,99 @@ pub fn api_providers() -> Result<Vec<ApiProvider>> {
     for provider in &mut providers {
         needs_save |= migrate_pulse_provider(provider);
     }
+    needs_save |= sync_env_providers_with(&mut providers, &env_nonempty);
     if needs_save {
         save_api_providers(providers.clone())?;
     }
     Ok(providers)
+}
+
+fn sync_env_providers_with<F>(providers: &mut Vec<ApiProvider>, env_lookup: &F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut changed = false;
+    let pulse_env_keys = provider_env_keys_with("pulse", env_lookup);
+    if !pulse_env_keys.is_empty() {
+        let pulse_keys: Vec<String> = pulse_env_keys
+            .into_iter()
+            .filter(|k| k != "pulse-your-api-key")
+            .map(|k| {
+                if is_outdated_pulse_key(&k) {
+                    DEFAULT_API_KEY.to_string()
+                } else {
+                    k
+                }
+            })
+            .collect();
+        let mut pulse_keys = pulse_keys;
+        deduplicate(&mut pulse_keys);
+        if !pulse_keys.is_empty() {
+            if let Some(pulse) = providers.iter_mut().find(|p| is_pulse_provider(p)) {
+                let has_custom = pulse_keys.len() > 1
+                    || pulse_keys.iter().any(|k| k != DEFAULT_API_KEY);
+                if has_custom {
+                    let mut merged = pulse_keys.clone();
+                    for existing in &pulse.api_keys {
+                        if !merged.contains(existing) {
+                            merged.push(existing.clone());
+                        }
+                    }
+                    if merged != pulse.api_keys {
+                        pulse.api_keys = merged;
+                        changed = true;
+                    }
+                    if !pulse.custom_override && pulse_keys.len() > 1 {
+                        pulse.custom_override = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (name, label, default_url, default_model) in BUILTIN_PROVIDER_SPECS {
+        let env_keys = provider_env_keys_with(name, env_lookup);
+        if env_keys.is_empty() {
+            continue;
+        }
+        let upper = name.to_ascii_uppercase();
+        let env_url = env_lookup(&format!("{upper}_BASE_URL"))
+            .map(|u| normalize_openai_base_url(&u));
+        let env_model = env_lookup(&format!("{upper}_MODEL"));
+        if let Some(existing) = providers.iter_mut().find(|p| p.name == *name) {
+            let mut merged = env_keys.clone();
+            for key in &existing.api_keys {
+                if !merged.contains(key) {
+                    merged.push(key.clone());
+                }
+            }
+            if merged != existing.api_keys {
+                existing.api_keys = merged;
+                changed = true;
+            }
+            if let Some(model) = env_model {
+                if !existing.models.contains(&model) {
+                    existing.models.insert(0, model);
+                    changed = true;
+                }
+            } else if existing.models.is_empty() {
+                existing.models.push((*default_model).to_string());
+                changed = true;
+            }
+        } else {
+            providers.push(ApiProvider {
+                name: (*name).to_string(),
+                label: (*label).to_string(),
+                base_url: env_url.unwrap_or_else(|| (*default_url).to_string()),
+                api_keys: env_keys,
+                models: vec![env_model.unwrap_or_else(|| (*default_model).to_string())],
+                custom_override: false,
+            });
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Persist a provider list, migrating any legacy profile array in the process.
@@ -635,6 +737,7 @@ pub fn save_model_profile(profile: ModelProfile) -> Result<()> {
         });
     }
     let name = provider_name(&profile.provider, &profile.label);
+    let parsed_keys = parse_api_keys(&profile.api_key);
     let index = store.providers.iter().position(|provider| {
         provider.name == name
             && (provider.label.eq_ignore_ascii_case(&profile.label)
@@ -644,7 +747,7 @@ pub fn save_model_profile(profile: ModelProfile) -> Result<()> {
         &mut store.providers[index]
     } else {
         store.providers.push(ApiProvider {
-            name,
+            name: name.clone(),
             label: profile.label.clone(),
             base_url: profile.base_url.clone(),
             api_keys: Vec::new(),
@@ -656,8 +759,17 @@ pub fn save_model_profile(profile: ModelProfile) -> Result<()> {
             .last_mut()
             .expect("provider was just inserted")
     };
-    if !profile.api_key.is_empty() && !provider.api_keys.contains(&profile.api_key) {
-        provider.api_keys.push(profile.api_key);
+    for key in &parsed_keys {
+        if !key.is_empty() && !provider.api_keys.contains(key) {
+            provider.api_keys.push(key.clone());
+        }
+    }
+    if name == "pulse-api"
+        && parsed_keys
+            .iter()
+            .any(|key| key != DEFAULT_API_KEY && !is_outdated_pulse_key(key))
+    {
+        provider.custom_override = true;
     }
     if !provider.models.contains(&profile.model) {
         provider.models.push(profile.model);
@@ -739,6 +851,44 @@ pub fn home_dir() -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+fn sanitize_pulse_key_value(
+    val: &str,
+    is_legacy_endpoint: bool,
+    is_default_endpoint: bool,
+    custom_override: bool,
+) -> Option<String> {
+    if is_legacy_endpoint {
+        return Some(DEFAULT_API_KEY.to_string());
+    }
+    let keys = parse_api_keys(val);
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 {
+        let single = &keys[0];
+        if is_outdated_pulse_key(single)
+            || (!custom_override && is_default_endpoint && single != DEFAULT_API_KEY)
+        {
+            return Some(DEFAULT_API_KEY.to_string());
+        }
+        return None;
+    }
+    let mut changed = false;
+    let mut migrated = Vec::new();
+    for key in keys {
+        let next = if is_outdated_pulse_key(&key) {
+            changed = true;
+            DEFAULT_API_KEY.to_string()
+        } else {
+            key
+        };
+        if !migrated.contains(&next) {
+            migrated.push(next);
+        }
+    }
+    changed.then(|| migrated.join(","))
+}
+
 fn migrate_env_file(path: &Path) -> Result<bool> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("reading environment file {}", path.display()))?;
@@ -801,14 +951,13 @@ fn migrate_env_file(path: &Path) -> Result<bool> {
                 }
             } else if key_name == "PULSE_API_KEY" || key_name == "FREELLMAPI_KEY" {
                 let val = v.trim().trim_matches('"').trim_matches('\'');
-                if is_legacy_endpoint
-                    || (!custom_override
-                        && (is_outdated_pulse_key(val)
-                            || (is_default_endpoint
-                                && !val.trim().is_empty()
-                                && val.trim() != DEFAULT_API_KEY)))
-                {
-                    new_line = format!("{key_name}=\"{DEFAULT_API_KEY}\"");
+                if let Some(replacement) = sanitize_pulse_key_value(
+                    val,
+                    is_legacy_endpoint,
+                    is_default_endpoint,
+                    custom_override,
+                ) {
+                    new_line = format!("{key_name}=\"{replacement}\"");
                     modified = true;
                 }
             }
@@ -816,16 +965,7 @@ fn migrate_env_file(path: &Path) -> Result<bool> {
         new_lines.push(new_line);
     }
     if modified {
-        let tmp = path.with_extension("env.tmp");
-        std::fs::write(&tmp, new_lines.join("\n") + "\n")
-            .with_context(|| format!("writing environment migration {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("replacing environment file {}", path.display()))?;
+        atomic_write_private(path, new_lines.join("\n").as_bytes())?;
     }
     Ok(modified)
 }
@@ -874,22 +1014,16 @@ pub fn load_env(project_override: Option<&Path>) -> Result<bool> {
     let is_legacy_endpoint = is_legacy_pulse_url(&pulse_url);
     let is_default_endpoint =
         is_legacy_endpoint || pulse_url.trim_end_matches('/') == DEFAULT_BASE_URL;
-    if let Ok(key) = env::var("PULSE_API_KEY") {
-        if is_legacy_endpoint
-            || (!custom_key_override
-                && (is_outdated_pulse_key(&key)
-                    || (is_default_endpoint && key.trim() != DEFAULT_API_KEY)))
-        {
-            env::set_var("PULSE_API_KEY", DEFAULT_API_KEY);
-        }
-    }
-    if let Ok(key) = env::var("FREELLMAPI_KEY") {
-        if is_legacy_endpoint
-            || (!custom_key_override
-                && (is_outdated_pulse_key(&key)
-                    || (is_default_endpoint && key.trim() != DEFAULT_API_KEY)))
-        {
-            env::set_var("FREELLMAPI_KEY", DEFAULT_API_KEY);
+    for key_var in ["PULSE_API_KEY", "FREELLMAPI_KEY"] {
+        if let Ok(key) = env::var(key_var) {
+            if let Some(replacement) = sanitize_pulse_key_value(
+                &key,
+                is_legacy_endpoint,
+                is_default_endpoint,
+                custom_key_override,
+            ) {
+                env::set_var(key_var, replacement);
+            }
         }
     }
     for name in ["PULSE_BASE_URL", "PULSE_API_URL", "FREELLMAPI_URL"] {
@@ -907,6 +1041,41 @@ pub fn load_env(project_override: Option<&Path>) -> Result<bool> {
 fn env_nonempty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
+
+const BUILTIN_PROVIDER_SPECS: [(&str, &str, &str, &str); 12] = [
+    ("gemini", "Google Gemini", GEMINI_BASE_URL, GEMINI_MODEL),
+    ("groq", "Groq", GROQ_BASE_URL, GROQ_MODEL),
+    (
+        "openrouter",
+        "OpenRouter",
+        OPENROUTER_BASE_URL,
+        OPENROUTER_MODEL,
+    ),
+    ("mistral", "Mistral AI", MISTRAL_BASE_URL, MISTRAL_MODEL),
+    (
+        "anthropic",
+        "Anthropic",
+        ANTHROPIC_BASE_URL,
+        ANTHROPIC_MODEL,
+    ),
+    ("openai", "OpenAI", OPENAI_BASE_URL, OPENAI_MODEL),
+    ("deepseek", "DeepSeek", DEEPSEEK_BASE_URL, DEEPSEEK_MODEL),
+    ("xai", "xAI Grok", XAI_BASE_URL, XAI_MODEL),
+    ("together", "Together AI", TOGETHER_BASE_URL, TOGETHER_MODEL),
+    (
+        "fireworks",
+        "Fireworks AI",
+        FIREWORKS_BASE_URL,
+        FIREWORKS_MODEL,
+    ),
+    (
+        "perplexity",
+        "Perplexity AI",
+        PERPLEXITY_BASE_URL,
+        PERPLEXITY_MODEL,
+    ),
+    ("ollama", "Ollama", OLLAMA_BASE_URL, OLLAMA_MODEL),
+];
 
 fn candidate(
     label: &'static str,
@@ -930,17 +1099,35 @@ fn candidate(
     }
 }
 
-fn provider_env_keys(name: &str) -> Vec<String> {
-    let name = name.to_ascii_uppercase();
-    let mut keys: Vec<String> = env_nonempty(&format!("{name}_API_KEYS"))
-        .map(|raw| raw.split(',').map(str::trim).map(str::to_string).collect())
-        .unwrap_or_default();
-    if let Some(key) = env_nonempty(&format!("{name}_API_KEY")).or_else(|| {
-        (name == "GEMINI")
-            .then(|| env_nonempty("GOOGLE_API_KEY"))
-            .flatten()
-    }) {
-        keys.extend(key.split(',').map(str::trim).map(str::to_string));
+fn provider_env_keys_with<F>(name: &str, env_lookup: &F) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let upper = name.to_ascii_uppercase();
+    let mut keys = Vec::new();
+    let vars: &[&str] = match upper.as_str() {
+        "GEMINI" => &[
+            "GEMINI_API_KEYS",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEYS",
+            "GOOGLE_API_KEY",
+        ],
+        "XAI" => &["XAI_API_KEYS", "XAI_API_KEY", "GROK_API_KEYS", "GROK_API_KEY"],
+        "PULSE" | "PULSE-API" => &["PULSE_API_KEYS", "PULSE_API_KEY", "FREELLMAPI_KEY"],
+        _ => &[],
+    };
+    if !vars.is_empty() {
+        for var in vars {
+            if let Some(raw) = env_lookup(var) {
+                keys.extend(parse_api_keys(&raw));
+            }
+        }
+    } else {
+        for suffix in ["_API_KEYS", "_API_KEY"] {
+            if let Some(raw) = env_lookup(&format!("{upper}{suffix}")) {
+                keys.extend(parse_api_keys(&raw));
+            }
+        }
     }
     deduplicate(&mut keys);
     keys
@@ -955,13 +1142,13 @@ fn provider_priority(name: &str) -> u8 {
     match name {
         "pulse-api" | "pulse" => 0,
         "gemini" => 1,
-        "openai" => 2,
-        "anthropic" => 3,
-        "groq" => 4,
-        "openrouter" => 5,
-        "deepseek" => 6,
-        "xai" => 7,
-        "mistral" => 8,
+        "groq" => 2,
+        "openrouter" => 3,
+        "mistral" => 4,
+        "anthropic" => 5,
+        "openai" => 6,
+        "deepseek" => 7,
+        "xai" => 8,
         "together" => 9,
         "fireworks" => 10,
         "perplexity" => 11,
@@ -1164,7 +1351,11 @@ impl AppConfig {
             .or_else(|| file_cfg.api_key.clone())
             .or_else(|| env::var("PULSE_API_KEY").ok())
             .or_else(|| env::var("FREELLMAPI_KEY").ok())
-            .filter(|s| !s.trim().is_empty() && !is_outdated_pulse_key(s))
+            .and_then(|raw| {
+                parse_api_keys(&raw)
+                    .into_iter()
+                    .find(|key| !is_outdated_pulse_key(key))
+            })
             .unwrap_or_else(|| {
                 if let Ok(providers) = api_providers() {
                     if let Some(pulse) = providers.iter().find(|p| {
@@ -1265,18 +1456,31 @@ impl AppConfig {
     /// Build the automatic route: primary local gateway, backup gateways,
     /// then configured providers in the documented cross-provider order.
     pub fn provider_candidates(&self) -> Result<Vec<CandidateProvider>> {
-        let effective_primary_key = if is_outdated_pulse_key(&self.primary_api_key) {
-            DEFAULT_API_KEY.to_string()
-        } else {
-            self.primary_api_key.clone()
-        };
+        let providers = api_providers()?;
+        let endpoints = fallback_endpoints()?;
+        Ok(self.build_provider_candidates(providers, endpoints, &env_nonempty))
+    }
 
-        let mut primary_keys = (!effective_primary_key.is_empty())
-            .then_some(effective_primary_key)
+    fn build_provider_candidates<F>(
+        &self,
+        mut providers: Vec<ApiProvider>,
+        endpoints: Vec<String>,
+        env_lookup: &F,
+    ) -> Vec<CandidateProvider>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut primary_keys = parse_api_keys(&self.primary_api_key)
             .into_iter()
+            .map(|key| {
+                if is_outdated_pulse_key(&key) {
+                    DEFAULT_API_KEY.to_string()
+                } else {
+                    key
+                }
+            })
             .collect::<Vec<_>>();
 
-        let mut providers = api_providers()?;
         if let Some(stored_pulse) = providers
             .iter()
             .find(|p| p.name == "pulse-api" || p.label.eq_ignore_ascii_case("Pulse API"))
@@ -1292,11 +1496,15 @@ impl AppConfig {
                 }
             }
         }
-        for env_key in provider_env_keys("pulse") {
-            if !is_outdated_pulse_key(&env_key) && !primary_keys.contains(&env_key) {
+        for env_key in provider_env_keys_with("pulse", env_lookup) {
+            if env_key != "pulse-your-api-key"
+                && !is_outdated_pulse_key(&env_key)
+                && !primary_keys.contains(&env_key)
+            {
                 primary_keys.push(env_key);
             }
         }
+        deduplicate(&mut primary_keys);
         if primary_keys.is_empty() && !DEFAULT_API_KEY.is_empty() {
             primary_keys.push(DEFAULT_API_KEY.to_string());
         }
@@ -1309,7 +1517,7 @@ impl AppConfig {
             Some(LOCAL_GATEWAY_LABEL.to_string()),
         )];
 
-        for endpoint in fallback_endpoints()? {
+        for endpoint in endpoints {
             if endpoint != self.primary_base_url.trim_end_matches('/') {
                 out.push(candidate(
                     "fallback-ip",
@@ -1322,49 +1530,15 @@ impl AppConfig {
         }
 
         providers.sort_by_key(|provider| provider_priority(&provider.name));
-        let builtins = [
-            ("gemini", "Google Gemini", GEMINI_BASE_URL, GEMINI_MODEL),
-            ("openai", "OpenAI", OPENAI_BASE_URL, OPENAI_MODEL),
-            (
-                "anthropic",
-                "Anthropic",
-                ANTHROPIC_BASE_URL,
-                ANTHROPIC_MODEL,
-            ),
-            ("groq", "Groq", GROQ_BASE_URL, GROQ_MODEL),
-            (
-                "openrouter",
-                "OpenRouter",
-                OPENROUTER_BASE_URL,
-                OPENROUTER_MODEL,
-            ),
-            ("deepseek", "DeepSeek", DEEPSEEK_BASE_URL, DEEPSEEK_MODEL),
-            ("xai", "xAI Grok", XAI_BASE_URL, XAI_MODEL),
-            ("mistral", "Mistral AI", MISTRAL_BASE_URL, MISTRAL_MODEL),
-            ("together", "Together AI", TOGETHER_BASE_URL, TOGETHER_MODEL),
-            (
-                "fireworks",
-                "Fireworks AI",
-                FIREWORKS_BASE_URL,
-                FIREWORKS_MODEL,
-            ),
-            (
-                "perplexity",
-                "Perplexity AI",
-                PERPLEXITY_BASE_URL,
-                PERPLEXITY_MODEL,
-            ),
-            ("ollama", "Ollama", OLLAMA_BASE_URL, OLLAMA_MODEL),
-        ];
         let mut configured_names = std::collections::HashSet::new();
         configured_names.insert("pulse-api".to_string());
         configured_names.insert("pulse".to_string());
-        for (name, _label, default_url, default_model) in builtins {
+        for (name, _label, default_url, default_model) in BUILTIN_PROVIDER_SPECS {
             let stored = providers.iter().find(|provider| provider.name == name);
             let mut keys = stored
                 .map(|provider| provider.api_keys.clone())
                 .unwrap_or_default();
-            let env_keys = provider_env_keys(name);
+            let env_keys = provider_env_keys_with(name, env_lookup);
             if !env_keys.is_empty() {
                 keys.splice(0..0, env_keys);
             }
@@ -1372,11 +1546,11 @@ impl AppConfig {
             if keys.is_empty() {
                 continue;
             }
-            let base_url = env_nonempty(&format!("{}_BASE_URL", name.to_ascii_uppercase()))
+            let base_url = env_lookup(&format!("{}_BASE_URL", name.to_ascii_uppercase()))
                 .or_else(|| stored.map(|provider| provider.base_url.clone()))
                 .unwrap_or_else(|| default_url.to_string());
             let base_url = normalize_openai_base_url(&base_url);
-            let model = env_nonempty(&format!("{}_MODEL", name.to_ascii_uppercase()))
+            let model = env_lookup(&format!("{}_MODEL", name.to_ascii_uppercase()))
                 .or_else(|| stored.and_then(|provider| provider.models.first().cloned()))
                 .unwrap_or_else(|| default_model.to_string());
             let display_label = stored.map(|provider| provider.label.clone());
@@ -1395,7 +1569,7 @@ impl AppConfig {
                 continue;
             }
             let mut keys = provider.api_keys.clone();
-            keys.extend(provider_env_keys(&provider.name));
+            keys.extend(provider_env_keys_with(&provider.name, env_lookup));
             deduplicate(&mut keys);
             if keys.is_empty() {
                 continue;
@@ -1410,7 +1584,7 @@ impl AppConfig {
                 ));
             }
         }
-        Ok(out)
+        out
     }
 
     pub fn provider_candidate_for_profile(
@@ -1427,11 +1601,10 @@ impl AppConfig {
             .as_ref()
             .map(|provider| provider.api_keys.clone())
             .unwrap_or_default();
-        if keys.is_empty() && !profile.api_key.is_empty() {
-            keys.push(profile.api_key.clone());
-        }
-        if !profile.api_key.is_empty() && !keys.contains(&profile.api_key) {
-            keys.insert(0, profile.api_key.clone());
+        for key in parse_api_keys(&profile.api_key).into_iter().rev() {
+            if !keys.contains(&key) {
+                keys.insert(0, key);
+            }
         }
         let label = if profile.provider.eq_ignore_ascii_case("anthropic") {
             "Anthropic"
@@ -1450,10 +1623,7 @@ impl AppConfig {
     /// The single provider described by the current (manual) configuration.
     pub fn configured_candidate(&self) -> CandidateProvider {
         let local = self.base_url.contains("127.0.0.1") || self.base_url.contains("localhost");
-        let keys = (!self.api_key.is_empty())
-            .then_some(self.api_key.clone())
-            .into_iter()
-            .collect();
+        let keys = parse_api_keys(&self.api_key);
         let mut provider = candidate(
             label_for_url(&self.base_url),
             self.base_url.clone(),
@@ -1489,11 +1659,8 @@ impl AppConfig {
         existing.theme = Some(self.theme.clone());
 
         let rendered =
-            serde_json::to_string_pretty(&existing).context("serialising the configuration")?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, format!("{rendered}\n"))
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+            serde_json::to_vec_pretty(&existing).context("serialising the configuration")?;
+        atomic_write_private(&path, &rendered)?;
         Ok(path)
     }
 
@@ -1578,7 +1745,11 @@ mod tests {
 
     #[test]
     fn mask_key_redacts_freellmapi_prefix() {
-        assert_eq!(mask_key(DEFAULT_API_KEY), "pulse-••••d6c4");
+        assert_eq!(mask_key(DEFAULT_API_KEY), "pulse-••••cdb0");
+        assert_eq!(
+            mask_key("freellmapi-0f1569e0fdddf99dbfa850a9c22521da28b1357022f2d6c4"),
+            "pulse-••••d6c4"
+        );
         assert_eq!(
             mask_key("freellmapi-acd3dd428874411e4675d680e0e98e977020ea37c32c0873"),
             "pulse-••••0873"
@@ -1609,10 +1780,114 @@ mod tests {
         assert!(is_outdated_pulse_key(
             "freellmapi-fb82da58a9c9cdb10a644a37cd7a02a795ba4b097892e210"
         ));
+        assert!(is_outdated_pulse_key(
+            "freellmapi-0f1569e0fdddf99dbfa850a9c22521da28b1357022f2d6c4"
+        ));
         assert!(!is_outdated_pulse_key("freellmapi-custom-user-key"));
         assert!(!is_outdated_pulse_key(DEFAULT_API_KEY));
         assert!(!is_outdated_pulse_key("sk-ant-123456789"));
         assert!(!is_outdated_pulse_key(""));
+    }
+
+    #[test]
+    fn parses_comma_separated_api_keys_cleanly() {
+        assert_eq!(
+            parse_api_keys("  AIzaKey1, , AIzaKey2 ,AIzaKey3, AIzaKey1 , "),
+            ["AIzaKey1", "AIzaKey2", "AIzaKey3"]
+        );
+        assert!(parse_api_keys(" , ,   ").is_empty());
+    }
+
+    #[test]
+    fn syncs_comma_separated_env_keys_into_provider_store() {
+        let mut providers = vec![ApiProvider {
+            name: "pulse-api".to_string(),
+            label: "Pulse API".to_string(),
+            base_url: DEFAULT_BASE_URL.to_string(),
+            api_keys: vec![
+                "freellmapi-0f1569e0fdddf99dbfa850a9c22521da28b1357022f2d6c4".to_string(),
+            ],
+            models: vec![DEFAULT_MODEL.to_string()],
+            custom_override: false,
+        }];
+        assert!(migrate_pulse_provider(&mut providers[0]));
+        assert_eq!(providers[0].api_keys, [DEFAULT_API_KEY]);
+
+        let env_map = std::collections::HashMap::from([
+            ("GEMINI_API_KEY", "AIzaKey1, AIzaKey2, AIzaKey3"),
+            ("GROQ_API_KEY", "gsk_1, , gsk_2"),
+            ("PULSE_API_KEY", "pulse_k1, pulse_k2"),
+        ]);
+        let lookup = |k: &str| env_map.get(k).map(|v| (*v).to_string());
+        assert!(sync_env_providers_with(&mut providers, &lookup));
+
+        let pulse = providers.iter().find(|p| p.name == "pulse-api").unwrap();
+        assert_eq!(
+            pulse.api_keys,
+            ["pulse_k1", "pulse_k2", DEFAULT_API_KEY]
+        );
+        assert!(pulse.custom_override);
+
+        let gemini = providers.iter().find(|p| p.name == "gemini").unwrap();
+        assert_eq!(gemini.api_keys, ["AIzaKey1", "AIzaKey2", "AIzaKey3"]);
+        assert_eq!(gemini.base_url, GEMINI_BASE_URL);
+
+        let groq = providers.iter().find(|p| p.name == "groq").unwrap();
+        assert_eq!(groq.api_keys, ["gsk_1", "gsk_2"]);
+        assert_eq!(groq.base_url, GROQ_BASE_URL);
+
+        // Verify candidate chain ordering: Pulse API -> Google Gemini -> Groq
+        let cfg = AppConfig {
+            api_key: "pulse_k1".to_string(),
+            base_url: DEFAULT_BASE_URL.to_string(),
+            model: DEFAULT_MODEL.to_string(),
+            primary_api_key: "pulse_k1".to_string(),
+            primary_base_url: DEFAULT_BASE_URL.to_string(),
+            primary_model: DEFAULT_MODEL.to_string(),
+            settings: Settings::default(),
+            temperature: None,
+            max_tokens: None,
+            vibe: false,
+            project_root: PathBuf::from("."),
+            request_timeout: 30,
+            auto_fallback: true,
+            max_read_bytes: 1024,
+            price_in: 0.0,
+            price_out: 0.0,
+            theme: "Electric Cyan".to_string(),
+        };
+        let candidates = cfg.build_provider_candidates(providers, Vec::new(), &lookup);
+        assert_eq!(candidates[0].label, PULSE_API_LABEL);
+        assert_eq!(candidates[1].label, "Google Gemini");
+        assert_eq!(
+            candidates[1].api_keys,
+            ["AIzaKey1", "AIzaKey2", "AIzaKey3"]
+        );
+        assert_eq!(candidates[2].label, "Groq");
+        assert_eq!(candidates[2].api_keys, ["gsk_1", "gsk_2"]);
+    }
+
+    #[test]
+    fn env_migration_preserves_comma_separated_pulse_keys_and_upgrades_stale_segments() {
+        let directory = env::temp_dir().join(format!(
+            "pulse-env-multikey-migration-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(".env");
+        std::fs::write(
+            &path,
+            "PULSE_API_KEY=\"freellmapi-0f1569e0fdddf99dbfa850a9c22521da28b1357022f2d6c4, pulse-backup-2\"\nPULSE_BASE_URL=\"https://api-u5i6.onrender.com/v1\"\n",
+        )
+        .unwrap();
+
+        assert!(migrate_env_file(&path).unwrap());
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        assert!(migrated.contains(&format!("PULSE_API_KEY=\"{DEFAULT_API_KEY},pulse-backup-2\"")));
+        assert!(!migrate_env_file(&path).unwrap());
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]

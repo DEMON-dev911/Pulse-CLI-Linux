@@ -167,12 +167,14 @@ async fn main() -> Result<()> {
     }
 
     // 3. Health-check the provider chain and adopt the first reachable provider.
-    let status = select_provider(&mut cfg, manual, quiet_mode).await?;
+    let (status, working_key_index) =
+        select_provider(&mut cfg, &automatic_routes, manual, quiet_mode).await?;
 
     // 4. Build the router client against the selected endpoint.
     let mut client = api::ApiClient::new(&cfg)?;
     if !manual && cfg.auto_fallback {
         client.configure_routes(automatic_routes);
+        client.sync_active_route(&cfg.base_url, working_key_index);
     }
 
     // 5. Cooperative cancellation: Ctrl+C aborts the in-flight turn instead of
@@ -389,30 +391,36 @@ async fn main() -> Result<()> {
 /// is walked in order and Pulse fails over to the first provider that answers.
 async fn select_provider(
     cfg: &mut config::AppConfig,
+    automatic_routes: &[config::CandidateProvider],
     manual: bool,
     quiet: bool,
-) -> Result<config::ProviderStatus> {
+) -> Result<(config::ProviderStatus, usize)> {
     let active = if manual || !cfg.auto_fallback {
         api::provider::resolve(vec![cfg.configured_candidate()]).await
     } else {
-        api::provider::resolve(cfg.provider_candidates()?).await
+        api::provider::resolve(automatic_routes.to_vec()).await
     };
 
     match active {
         Some(active) => {
             cfg.apply_provider(&active.provider);
-            Ok(config::ProviderStatus {
-                provider: active
-                    .provider
-                    .display_label
-                    .clone()
-                    .unwrap_or_else(|| active.provider.label.to_string()),
-                model: active.provider.model.clone(),
-                base_url: cfg.base_url.clone(),
-                detail: active.probe.detail.clone(),
-                latency_ms: active.probe.latency.as_millis(),
-                fallback_note: active.fallback_note(),
-            })
+            let working_key_index = active.probe.working_key_index;
+            let fallback_note = active.fallback_note();
+            Ok((
+                config::ProviderStatus {
+                    provider: active
+                        .provider
+                        .display_label
+                        .clone()
+                        .unwrap_or_else(|| active.provider.label.to_string()),
+                    model: active.provider.model.clone(),
+                    base_url: cfg.base_url.clone(),
+                    detail: active.probe.detail.clone(),
+                    latency_ms: active.probe.latency.as_millis(),
+                    fallback_note,
+                },
+                working_key_index,
+            ))
         }
         None => {
             if !manual && cfg.auto_fallback && !quiet {
@@ -421,18 +429,21 @@ async fn select_provider(
                 );
             }
 
-            Ok(config::ProviderStatus {
-                provider: if manual {
-                    config::label_for_url(&cfg.base_url).to_string()
-                } else {
-                    "offline".to_string()
+            Ok((
+                config::ProviderStatus {
+                    provider: if manual {
+                        config::label_for_url(&cfg.base_url).to_string()
+                    } else {
+                        "offline".to_string()
+                    },
+                    model: cfg.model.clone(),
+                    base_url: cfg.base_url.clone(),
+                    detail: "offline".to_string(),
+                    latency_ms: 0,
+                    fallback_note: None,
                 },
-                model: cfg.model.clone(),
-                base_url: cfg.base_url.clone(),
-                detail: "offline".to_string(),
-                latency_ms: 0,
-                fallback_note: None,
-            })
+                0,
+            ))
         }
     }
 }

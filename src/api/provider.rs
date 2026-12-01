@@ -23,6 +23,8 @@ pub struct ProbeOutcome {
     pub detail: String,
     /// Round-trip time of the probe.
     pub latency: Duration,
+    /// Zero-based index of the credential in `provider.api_keys` that succeeded.
+    pub working_key_index: usize,
 }
 
 impl ProbeOutcome {
@@ -64,7 +66,7 @@ async fn probe(client: &Client, provider: &CandidateProvider) -> ProbeOutcome {
     };
     let outcome = tokio::time::timeout(Duration::from_millis(provider.probe_timeout_ms), async {
         let mut last_status = None;
-        for key in &keys {
+        for (key_index, key) in keys.iter().enumerate() {
             for attempt in 0..=2 {
                 let response = client.get(&url).bearer_auth(key).send().await;
                 match response {
@@ -73,7 +75,7 @@ async fn probe(client: &Client, provider: &CandidateProvider) -> ProbeOutcome {
                         let status = response_status.as_u16();
                         if response_status.is_success() {
                             drop(resp);
-                            return Ok(status);
+                            return Ok((status, key_index));
                         }
                         last_status = Some(status);
                         // Cold-start retry for Render gateways
@@ -82,7 +84,7 @@ async fn probe(client: &Client, provider: &CandidateProvider) -> ProbeOutcome {
                             continue;
                         }
                         if !matches!(status, 401 | 403 | 429) && !(500..600).contains(&status) {
-                            return Ok(status);
+                            return Ok((status, key_index));
                         }
                         break;
                     }
@@ -95,7 +97,9 @@ async fn probe(client: &Client, provider: &CandidateProvider) -> ProbeOutcome {
                 }
             }
         }
-        last_status.ok_or_else(|| "no API keys configured".to_string())
+        last_status
+            .map(|status| (status, 0))
+            .ok_or_else(|| "no API keys configured".to_string())
     })
     .await;
     match outcome {
@@ -103,13 +107,15 @@ async fn probe(client: &Client, provider: &CandidateProvider) -> ProbeOutcome {
             online: false,
             detail: "offline (timeout)".to_string(),
             latency: started.elapsed(),
+            working_key_index: 0,
         },
         Ok(Err(e)) => ProbeOutcome {
             online: false,
             detail: format!("offline ({e})"),
             latency: started.elapsed(),
+            working_key_index: 0,
         },
-        Ok(Ok(code)) => {
+        Ok(Ok((code, working_key_index))) => {
             let gateway_failure = matches!(code, 502 | 503 | 504);
             let auth_failure = matches!(code, 401 | 403);
             let online = (200..300).contains(&code);
@@ -123,6 +129,7 @@ async fn probe(client: &Client, provider: &CandidateProvider) -> ProbeOutcome {
                     format!("reachable ({code})")
                 },
                 latency: started.elapsed(),
+                working_key_index,
             }
         }
     }
@@ -174,6 +181,7 @@ mod tests {
                 online: false,
                 detail: format!("offline ({status})"),
                 latency: Duration::ZERO,
+                working_key_index: 0,
             };
             assert!(!outcome.usable());
         }
@@ -181,6 +189,7 @@ mod tests {
             online: true,
             detail: "online (200)".to_string(),
             latency: Duration::ZERO,
+            working_key_index: 0,
         }
         .usable());
     }

@@ -1,6 +1,6 @@
 # Maintainer: Virat Kumar <nayaksona0426@gmail.com>
 pkgname=pulse-bin
-pkgver=5.0.1
+pkgver=5.0.2
 pkgrel=1
 pkgdesc='Pulse — an ultra-fast, autonomous terminal coding agent and vibe-coding CLI'
 arch=('x86_64')

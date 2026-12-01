@@ -121,6 +121,18 @@ impl ApiClient {
         }
     }
 
+    /// Synchronize the active route and key index after startup probing.
+    pub fn sync_active_route(&self, base_url: &str, key_index: usize) {
+        let target = base_url.trim_end_matches('/');
+        if let Ok(routes) = self.routes.lock() {
+            if let Some(index) = routes.iter().position(|r| r.base_url == target) {
+                self.activate_route(index);
+                let bounded = key_index.min(routes[index].api_keys.len().saturating_sub(1));
+                self.activate_key(index, bounded);
+            }
+        }
+    }
+
     /// Pin the client to one route, disabling automatic failover.
     pub fn set_single_route(&mut self, route: CandidateProvider) {
         self.configure_routes(vec![route]);
@@ -212,7 +224,10 @@ impl ApiClient {
         let active = self.active_route.lock().map(|index| *index).unwrap_or(0);
         if let Ok(mut routes) = self.routes.lock() {
             for (index, route) in routes.iter_mut().enumerate() {
-                if route.label != "Gemini" || index == active {
+                if index == active
+                    || route.label == crate::config::PULSE_API_LABEL
+                    || route.label == "fallback-ip"
+                {
                     route.model = model.clone();
                 }
             }
@@ -362,7 +377,12 @@ impl ApiClient {
                             let status = resp.status().as_u16();
                             // If the gateway returns 400/404 for an unsupported model ID on Pulse API,
                             // automatically retry once with "auto" before failing over to other providers.
-                            if matches!(status, 400 | 404) && !anthropic && route.model != "auto" {
+                            if matches!(status, 400 | 404)
+                                && !anthropic
+                                && route.model != "auto"
+                                && (route.label == crate::config::PULSE_API_LABEL
+                                    || route.label == "fallback-ip")
+                            {
                                 let mut auto_payload = payload.clone();
                                 auto_payload["model"] = json!("auto");
                                 let auto_req =
@@ -389,7 +409,7 @@ impl ApiClient {
                             }
                             break;
                         }
-                        Err(_) if attempt < 2 => {
+                        Err(ref err) if !err.is_timeout() && attempt < 2 => {
                             tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
                         }
                         Err(_) => {
@@ -520,7 +540,12 @@ impl ApiClient {
                             let status = resp.status().as_u16();
                             // If the gateway returns 400/404 for an unsupported model ID on Pulse API,
                             // automatically retry once with "auto" before failing over to other providers.
-                            if matches!(status, 400 | 404) && !anthropic && route.model != "auto" {
+                            if matches!(status, 400 | 404)
+                                && !anthropic
+                                && route.model != "auto"
+                                && (route.label == crate::config::PULSE_API_LABEL
+                                    || route.label == "fallback-ip")
+                            {
                                 let mut auto_payload = payload.clone();
                                 auto_payload["model"] = json!("auto");
                                 let auto_req =
@@ -547,7 +572,7 @@ impl ApiClient {
                             }
                             break;
                         }
-                        Err(_) if attempt < 2 => {
+                        Err(ref err) if !err.is_timeout() && attempt < 2 => {
                             tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
                         }
                         Err(_) => {
@@ -1260,5 +1285,125 @@ mod tests {
             .unwrap();
         assert_eq!(message.content.as_deref(), Some("auto-success"));
         assert_eq!(server.await.unwrap(), ["non-existent-model", "auto"]);
+    }
+
+    #[tokio::test]
+    async fn pulse_api_fails_over_to_gemini_multi_key_and_remembers_working_key() {
+        let pulse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pulse_url = format!("http://{}/v1", pulse_listener.local_addr().unwrap());
+        let gemini_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gemini_url = format!("http://{}/v1", gemini_listener.local_addr().unwrap());
+
+        let pulse_server = tokio::spawn(async move {
+            let (mut socket, _) = pulse_listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let body = r#"{"error":"unauthorized"}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let gemini_server = tokio::spawn(async move {
+            let mut observed_keys = Vec::new();
+            // Turn 1: Key #1 -> 429, Key #2 -> 403, Key #3 -> 200
+            // Turn 2: Key #3 directly -> 200 (4 requests total)
+            for attempt in 0..4 {
+                let (mut socket, _) = gemini_listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|length| length.parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        if let Some(key) = headers.lines().find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .starts_with("authorization: bearer ")
+                                .then(|| line["authorization: bearer ".len()..].to_string())
+                        }) {
+                            observed_keys.push(key);
+                        }
+                        break;
+                    }
+                }
+                let (status, body) = match attempt {
+                    0 => ("429 Too Many Requests", r#"{"error":"rate_limit"}"#),
+                    1 => ("403 Forbidden", r#"{"error":"forbidden"}"#),
+                    _ => (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":"gemini-ok"}}]}"#,
+                    ),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            observed_keys
+        });
+
+        let mut client = ApiClient::new(&test_config(pulse_url.clone())).unwrap();
+        client.configure_routes(vec![
+            CandidateProvider {
+                label: crate::config::PULSE_API_LABEL,
+                base_url: pulse_url,
+                api_key: "pulse-stale-key".to_string(),
+                api_keys: vec!["pulse-stale-key".to_string()],
+                model: "auto".to_string(),
+                display_label: Some(crate::config::PULSE_API_LABEL.to_string()),
+                probe_timeout_ms: 800,
+            },
+            CandidateProvider {
+                label: "Google Gemini",
+                base_url: gemini_url.clone(),
+                api_key: "AIzaKey1".to_string(),
+                api_keys: vec![
+                    "AIzaKey1".to_string(),
+                    "AIzaKey2".to_string(),
+                    "AIzaKey3".to_string(),
+                ],
+                model: crate::config::GEMINI_MODEL.to_string(),
+                display_label: Some("Google Gemini".to_string()),
+                probe_timeout_ms: 800,
+            },
+        ]);
+
+        let (msg1, _) = client
+            .complete_chat(&[Message::user("turn 1")], None)
+            .await
+            .unwrap();
+        assert_eq!(msg1.content.as_deref(), Some("gemini-ok"));
+        assert_eq!(client.active_route().unwrap().base_url, gemini_url);
+        assert_eq!(client.preferred_key_index(1, 3), 2);
+
+        // Second turn goes straight to Gemini Key #3 without hitting Pulse API or Key #1/#2 again
+        let (msg2, _) = client
+            .complete_chat(&[Message::user("turn 2")], None)
+            .await
+            .unwrap();
+        assert_eq!(msg2.content.as_deref(), Some("gemini-ok"));
+
+        pulse_server.await.unwrap();
+        assert_eq!(
+            gemini_server.await.unwrap(),
+            ["AIzaKey1", "AIzaKey2", "AIzaKey3", "AIzaKey3"]
+        );
     }
 }

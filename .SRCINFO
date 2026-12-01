@@ -1,13 +1,13 @@
 pkgbase = pulse-bin
 	pkgdesc = Pulse — an ultra-fast, autonomous terminal coding agent and vibe-coding CLI
-	pkgver = 5.0.1
+	pkgver = 5.0.2
 	pkgrel = 1
 	url = https://github.com/DEMON-dev911/Pulse-CLI
 	arch = x86_64
 	license = MIT
 	provides = pulse
 	conflicts = pulse
-	source = pulse-linux-x86_64.tar.gz::https://github.com/DEMON-dev911/Pulse-CLI/releases/download/v5.0.1/pulse-linux-x86_64.tar.gz
+	source = pulse-linux-x86_64.tar.gz::https://github.com/DEMON-dev911/Pulse-CLI/releases/download/v5.0.2/pulse-linux-x86_64.tar.gz
 	sha256sums = SKIP
 
 pkgname = pulse-bin
